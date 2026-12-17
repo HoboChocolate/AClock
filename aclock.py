@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""AClock: a small 24-hour analog desktop clock widget.
+
+The hour hand goes round once a day, with midnight (0) at the top and noon at
+the bottom. The face also shows a tiny digital clock and the current moon phase.
+
+Mouse and keys:
+  drag with left button   move the clock (it snaps to screen corners and edges)
+  scroll wheel            make it bigger or smaller
+  drag the corner grip    resize (bottom-right, shows on hover)
+  click the sun/moon icon switch light/dark mode (top-right, shows on hover)
+  right-click             menu with all options
+  D                       toggle light/dark
+  Q or Esc                quit
+"""
+
+import json
+import math
+import os
+import sys
+from datetime import datetime, timezone
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+APP_NAME = "AClock"
+CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "aclock")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+AUTOSTART_PATH = os.path.join(GLib.get_user_config_dir(), "autostart", "aclock.desktop")
+
+MIN_SIZE = 110
+MAX_SIZE = 900
+SNAP_DISTANCE = 48  # px from a screen edge at which the clock snaps to it
+SNAP_MARGIN = 8     # gap left between the clock and the screen edge
+
+DEFAULTS = {
+    "size": 220,
+    "x": None,
+    "y": None,
+    "dark": True,
+    "show_seconds": True,
+    "on_top": False,
+}
+
+# Colours as (r, g, b, a) with 0..1 components.
+THEMES = {
+    "dark": {
+        "face": (0.11, 0.12, 0.15, 0.92),
+        "rim": (0.32, 0.35, 0.42, 1.0),
+        "tick_major": (0.85, 0.87, 0.92, 1.0),
+        "tick_minor": (0.50, 0.53, 0.60, 1.0),
+        "number": (0.82, 0.84, 0.90, 1.0),
+        "hour": (0.93, 0.94, 0.97, 1.0),
+        "minute": (0.80, 0.83, 0.90, 1.0),
+        "second": (0.95, 0.45, 0.30, 1.0),
+        "digital": (0.70, 0.85, 1.00, 1.0),
+        "night": (0.06, 0.07, 0.10, 0.55),
+        "moon_lit": (0.95, 0.93, 0.82, 1.0),
+        "moon_dark": (0.22, 0.24, 0.30, 1.0),
+        "ui": (0.85, 0.87, 0.92, 0.85),
+    },
+    "light": {
+        "face": (0.97, 0.97, 0.95, 0.94),
+        "rim": (0.62, 0.64, 0.68, 1.0),
+        "tick_major": (0.15, 0.16, 0.20, 1.0),
+        "tick_minor": (0.55, 0.57, 0.62, 1.0),
+        "number": (0.20, 0.21, 0.26, 1.0),
+        "hour": (0.10, 0.11, 0.14, 1.0),
+        "minute": (0.22, 0.24, 0.30, 1.0),
+        "second": (0.85, 0.25, 0.15, 1.0),
+        "digital": (0.10, 0.35, 0.65, 1.0),
+        "night": (0.80, 0.82, 0.88, 0.45),
+        "moon_lit": (0.98, 0.96, 0.85, 1.0),
+        "moon_dark": (0.35, 0.37, 0.44, 1.0),
+        "ui": (0.20, 0.21, 0.26, 0.85),
+    },
+}
+
+FONT = "Ubuntu Sans"
+
+# ---------------------------------------------------------------- moon phase
+
+SYNODIC_MONTH = 29.530588853
+# A known new moon: 2000-01-06 18:14 UTC.
+REFERENCE_NEW_MOON = datetime(2000, 1, 6, 18, 14, tzinfo=timezone.utc)
+
+
+def moon_phase(when=None):
+    """Return the moon's age as a fraction of the cycle: 0 new, 0.5 full."""
+    when = when or datetime.now(timezone.utc)
+    days = (when - REFERENCE_NEW_MOON).total_seconds() / 86400.0
+    return (days % SYNODIC_MONTH) / SYNODIC_MONTH
+
+
+def moon_phase_name(phase):
+    names = [
+        "New moon", "Waxing crescent", "First quarter", "Waxing gibbous",
+        "Full moon", "Waning gibbous", "Last quarter", "Waning crescent",
+    ]
+    return names[int((phase * 8) + 0.5) % 8]
+
+
+def moon_illumination(phase):
+    return (1 - math.cos(2 * math.pi * phase)) / 2
+
+
+# ---------------------------------------------------------------- drawing
+
+
+def set_rgba(cr, rgba):
+    cr.set_source_rgba(*rgba)
+
+
+def draw_moon(cr, cx, cy, r, phase, theme):
+    """Draw the moon as seen from the northern hemisphere."""
+    # Dark disc.
+    set_rgba(cr, theme["moon_dark"])
+    cr.arc(cx, cy, r, 0, 2 * math.pi)
+    cr.fill()
+
+    # Lit part: bounded by one limb and the terminator, an ellipse whose
+    # horizontal half-width is r * cos(2 * pi * phase).
+    k = math.cos(2 * math.pi * phase)
+    waxing = phase < 0.5
+    steps = 48
+    pts = []
+    for i in range(steps + 1):  # limb, top to bottom
+        y = -r + 2 * r * i / steps
+        w = math.sqrt(max(0.0, r * r - y * y))
+        pts.append((w if waxing else -w, y))
+    for i in range(steps, -1, -1):  # terminator, bottom to top
+        y = -r + 2 * r * i / steps
+        w = math.sqrt(max(0.0, r * r - y * y))
+        pts.append((k * w if waxing else -k * w, y))
+    cr.move_to(cx + pts[0][0], cy + pts[0][1])
+    for x, y in pts[1:]:
+        cr.line_to(cx + x, cy + y)
+    cr.close_path()
+    set_rgba(cr, theme["moon_lit"])
+    cr.fill()
+
+    # Thin outline so a new moon is still visible.
+    cr.set_line_width(max(0.6, r * 0.06))
+    set_rgba(cr, theme["tick_minor"])
+    cr.arc(cx, cy, r, 0, 2 * math.pi)
+    cr.stroke()
+
+
+def draw_hand(cr, cx, cy, angle, length, tail, width, rgba):
+    """angle in radians, 0 = straight up, clockwise."""
+    dx, dy = math.sin(angle), -math.cos(angle)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_width(width)
+    set_rgba(cr, rgba)
+    cr.move_to(cx - dx * tail, cy - dy * tail)
+    cr.line_to(cx + dx * length, cy + dy * length)
+    cr.stroke()
+
+
+def centered_text(cr, text, x, y, size, rgba, bold=False):
+    cr.select_font_face(
+        FONT, cairo.FONT_SLANT_NORMAL,
+        cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL,
+    )
+    cr.set_font_size(size)
+    ext = cr.text_extents(text)
+    cr.move_to(x - ext.x_advance / 2, y - (ext.y_bearing + ext.height / 2))
+    set_rgba(cr, rgba)
+    cr.show_text(text)
+
+
+def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False):
+    """Draw the whole clock into a size x size area. Used by the window and tests."""
+    theme = THEMES["dark" if dark else "light"]
+    cx = cy = size / 2
+    r = size / 2 - max(2, size * 0.02)
+
+    # Face and rim.
+    cr.arc(cx, cy, r, 0, 2 * math.pi)
+    set_rgba(cr, theme["face"])
+    cr.fill_preserve()
+    cr.set_line_width(max(1.5, size * 0.012))
+    set_rgba(cr, theme["rim"])
+    cr.stroke()
+
+    # Night shading: on a 24h dial with 0 at the top, 18:00 to 06:00 is the
+    # top half, so shade a light band there.
+    band_outer = r * 0.97
+    band_inner = r * 0.80
+    a0 = -math.pi / 2 + math.radians(-90)  # 18:00
+    a1 = -math.pi / 2 + math.radians(90)   # 06:00
+    cr.new_path()
+    cr.arc(cx, cy, band_outer, a0, a1)
+    cr.arc_negative(cx, cy, band_inner, a1, a0)
+    cr.close_path()
+    set_rgba(cr, theme["night"])
+    cr.fill()
+
+    # Ticks: 24 hour ticks plus quarter-hour minor ticks.
+    for i in range(96):
+        ang = 2 * math.pi * i / 96
+        dx, dy = math.sin(ang), -math.cos(ang)
+        if i % 4 == 0:
+            hour = i // 4
+            inner = r * (0.84 if hour % 2 == 0 else 0.87)
+            cr.set_line_width(max(1.0, size * (0.012 if hour % 6 == 0 else 0.007)))
+            set_rgba(cr, theme["tick_major"])
+        else:
+            inner = r * 0.92
+            cr.set_line_width(max(0.5, size * 0.003))
+            set_rgba(cr, theme["tick_minor"])
+        cr.move_to(cx + dx * inner, cy + dy * inner)
+        cr.line_to(cx + dx * r * 0.96, cy + dy * r * 0.96)
+        cr.stroke()
+
+    # Numbers for even hours.
+    num_r = r * 0.71
+    num_size = max(6.0, size * 0.052)
+    for hour in range(0, 24, 2):
+        ang = 2 * math.pi * hour / 24
+        x = cx + math.sin(ang) * num_r
+        y = cy - math.cos(ang) * num_r
+        centered_text(cr, str(hour), x, y, num_size, theme["number"], bold=hour % 6 == 0)
+
+    # Moon phase in the upper part of the face.
+    phase = moon_phase(now.astimezone(timezone.utc))
+    draw_moon(cr, cx, cy - r * 0.36, r * 0.11, phase, theme)
+
+    # Tiny digital clock in the lower part.
+    digital = now.strftime("%H:%M:%S" if show_seconds else "%H:%M")
+    centered_text(cr, digital, cx, cy + r * 0.34, max(6.0, size * 0.058), theme["digital"])
+    centered_text(cr, now.strftime("%a %d %b"), cx, cy + r * 0.46,
+                  max(5.0, size * 0.038), theme["tick_minor"])
+
+    # Hands.
+    secs = now.second + now.microsecond / 1e6
+    mins = now.minute + secs / 60
+    hours = now.hour + mins / 60
+    draw_hand(cr, cx, cy, 2 * math.pi * hours / 24, r * 0.52, r * 0.08,
+              max(2.0, size * 0.028), theme["hour"])
+    draw_hand(cr, cx, cy, 2 * math.pi * mins / 60, r * 0.80, r * 0.10,
+              max(1.5, size * 0.016), theme["minute"])
+    if show_seconds:
+        draw_hand(cr, cx, cy, 2 * math.pi * secs / 60, r * 0.86, r * 0.14,
+                  max(0.8, size * 0.006), theme["second"])
+    cr.arc(cx, cy, max(2.0, size * 0.02), 0, 2 * math.pi)
+    set_rgba(cr, theme["second"] if show_seconds else theme["hour"])
+    cr.fill()
+
+    if hover:
+        draw_controls(cr, size, dark, theme)
+
+
+def control_rects(size):
+    """Hit boxes (x, y, w, h) for the theme toggle and the resize grip."""
+    s = max(14, size * 0.11)
+    return {
+        "toggle": (size - s - 2, 2, s, s),
+        "grip": (size - s - 2, size - s - 2, s, s),
+    }
+
+
+def draw_controls(cr, size, dark, theme):
+    rects = control_rects(size)
+    x, y, w, h = rects["toggle"]
+    cx, cy, rr = x + w / 2, y + h / 2, w * 0.28
+    set_rgba(cr, theme["ui"])
+    if dark:  # show a sun: click to go light
+        cr.arc(cx, cy, rr * 0.6, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_line_width(max(1.0, w * 0.07))
+        for i in range(8):
+            a = i * math.pi / 4
+            cr.move_to(cx + math.cos(a) * rr * 0.95, cy + math.sin(a) * rr * 0.95)
+            cr.line_to(cx + math.cos(a) * rr * 1.4, cy + math.sin(a) * rr * 1.4)
+            cr.stroke()
+    else:  # show a crescent: click to go dark
+        cr.arc(cx, cy, rr * 1.1, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.arc(cx + rr * 0.55, cy - rr * 0.35, rr * 0.95, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+    x, y, w, h = rects["grip"]
+    cr.set_line_width(max(1.0, w * 0.08))
+    set_rgba(cr, theme["ui"])
+    for f in (0.3, 0.55, 0.8):
+        cr.move_to(x + w, y + h * (1 - f))
+        cr.line_to(x + w * (1 - f), y + h)
+        cr.stroke()
+
+
+# ---------------------------------------------------------------- config
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_PATH) as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    cfg["size"] = int(min(MAX_SIZE, max(MIN_SIZE, cfg["size"])))
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+# ---------------------------------------------------------------- window
+
+
+def inside(rect, x, y):
+    rx, ry, rw, rh = rect
+    return rx <= x <= rx + rw and ry <= y <= ry + rh
+
+
+class ClockWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title=APP_NAME)
+        self.cfg = load_config()
+        self.hover = False
+        self.snap_timer = None
+        self.save_timer = None
+
+        self.set_decorated(False)
+        self.set_app_paintable(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        self.stick()  # show on every workspace
+        self.apply_layer()
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+
+        # Keep the window square while resizing.
+        hints = Gdk.Geometry()
+        hints.min_width = hints.min_height = MIN_SIZE
+        hints.max_width = hints.max_height = MAX_SIZE
+        hints.min_aspect = hints.max_aspect = 1.0
+        self.set_geometry_hints(
+            None, hints,
+            Gdk.WindowHints.MIN_SIZE | Gdk.WindowHints.MAX_SIZE | Gdk.WindowHints.ASPECT,
+        )
+
+        size = self.cfg["size"]
+        self.set_default_size(size, size)
+        self.resize(size, size)
+        if self.cfg["x"] is not None and self.cfg["y"] is not None:
+            self.move(self.cfg["x"], self.cfg["y"])
+        else:
+            self.place_in_corner("top-right")
+
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.SCROLL_MASK
+            | Gdk.EventMask.SMOOTH_SCROLL_MASK
+            | Gdk.EventMask.ENTER_NOTIFY_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.KEY_PRESS_MASK
+        )
+        self.connect("draw", self.on_draw)
+        self.connect("button-press-event", self.on_button_press)
+        self.connect("scroll-event", self.on_scroll)
+        self.connect("enter-notify-event", self.on_enter)
+        self.connect("leave-notify-event", self.on_leave)
+        self.connect("key-press-event", self.on_key)
+        self.connect("configure-event", self.on_configure)
+        self.connect("destroy", self.on_destroy)
+
+        self.menu = self.build_menu()
+        self.tick()
+
+    # ---- layout helpers
+
+    def apply_layer(self):
+        self.set_keep_above(self.cfg["on_top"])
+        self.set_keep_below(not self.cfg["on_top"])
+
+    def workarea(self):
+        display = Gdk.Display.get_default()
+        gdk_win = self.get_window()
+        if gdk_win is not None:
+            monitor = display.get_monitor_at_window(gdk_win)
+        else:
+            monitor = display.get_primary_monitor() or display.get_monitor(0)
+        return monitor.get_workarea()
+
+    def place_in_corner(self, corner):
+        wa = self.workarea()
+        w, h = self.get_size()
+        x = wa.x + SNAP_MARGIN if "left" in corner else wa.x + wa.width - w - SNAP_MARGIN
+        y = wa.y + SNAP_MARGIN if "top" in corner else wa.y + wa.height - h - SNAP_MARGIN
+        self.move(x, y)
+        self.remember_position(x, y)
+
+    def snap(self):
+        """Pull the clock to a screen edge or corner if it was dropped close to one."""
+        self.snap_timer = None
+        x, y = self.get_position()
+        w, h = self.get_size()
+        wa = self.workarea()
+        left, top = wa.x + SNAP_MARGIN, wa.y + SNAP_MARGIN
+        right = wa.x + wa.width - w - SNAP_MARGIN
+        bottom = wa.y + wa.height - h - SNAP_MARGIN
+        nx, ny = x, y
+        if abs(x - left) <= SNAP_DISTANCE:
+            nx = left
+        elif abs(x - right) <= SNAP_DISTANCE:
+            nx = right
+        if abs(y - top) <= SNAP_DISTANCE:
+            ny = top
+        elif abs(y - bottom) <= SNAP_DISTANCE:
+            ny = bottom
+        # Keep it fully on screen.
+        nx = min(max(nx, wa.x), wa.x + wa.width - w)
+        ny = min(max(ny, wa.y), wa.y + wa.height - h)
+        if (nx, ny) != (x, y):
+            self.move(nx, ny)
+        self.remember_position(nx, ny)
+        return False
+
+    def remember_position(self, x, y):
+        self.cfg["x"], self.cfg["y"] = int(x), int(y)
+        self.schedule_save()
+
+    def schedule_save(self):
+        if self.save_timer:
+            GLib.source_remove(self.save_timer)
+        self.save_timer = GLib.timeout_add(500, self.flush_save)
+
+    def flush_save(self):
+        self.save_timer = None
+        save_config(self.cfg)
+        return False
+
+    def set_clock_size(self, size):
+        size = int(min(MAX_SIZE, max(MIN_SIZE, size)))
+        if size == self.cfg["size"]:
+            return
+        # Grow or shrink around whichever corner the clock is nearest to, so a
+        # clock parked in the bottom-right stays there.
+        x, y = self.get_position()
+        old = self.cfg["size"]
+        wa = self.workarea()
+        if x + old / 2 > wa.x + wa.width / 2:
+            x -= size - old
+        if y + old / 2 > wa.y + wa.height / 2:
+            y -= size - old
+        self.cfg["size"] = size
+        self.resize(size, size)
+        self.move(int(x), int(y))
+        self.schedule_snap()
+
+    def schedule_snap(self):
+        if self.snap_timer:
+            GLib.source_remove(self.snap_timer)
+        self.snap_timer = GLib.timeout_add(350, self.snap)
+
+    # ---- menu
+
+    def build_menu(self):
+        menu = Gtk.Menu()
+
+        self.dark_item = Gtk.CheckMenuItem(label="Dark mode")
+        self.dark_item.set_active(self.cfg["dark"])
+        self.dark_item.connect("toggled", lambda i: self.set_dark(i.get_active()))
+        menu.append(self.dark_item)
+
+        sec = Gtk.CheckMenuItem(label="Show seconds")
+        sec.set_active(self.cfg["show_seconds"])
+        sec.connect("toggled", self.on_toggle_seconds)
+        menu.append(sec)
+
+        top = Gtk.CheckMenuItem(label="Always on top")
+        top.set_active(self.cfg["on_top"])
+        top.connect("toggled", self.on_toggle_on_top)
+        menu.append(top)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        size_item = Gtk.MenuItem(label="Size")
+        size_menu = Gtk.Menu()
+        for label, px in (("Small", 150), ("Medium", 220), ("Large", 320), ("Huge", 480)):
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", lambda _i, p=px: self.set_clock_size(p))
+            size_menu.append(item)
+        size_item.set_submenu(size_menu)
+        menu.append(size_item)
+
+        corner_item = Gtk.MenuItem(label="Move to corner")
+        corner_menu = Gtk.Menu()
+        for label, key in (("Top left", "top-left"), ("Top right", "top-right"),
+                           ("Bottom left", "bottom-left"), ("Bottom right", "bottom-right")):
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", lambda _i, k=key: self.place_in_corner(k))
+            corner_menu.append(item)
+        corner_item.set_submenu(corner_menu)
+        menu.append(corner_item)
+
+        auto = Gtk.CheckMenuItem(label="Start at login")
+        auto.set_active(os.path.exists(AUTOSTART_PATH))
+        auto.connect("toggled", self.on_toggle_autostart)
+        menu.append(auto)
+
+        menu.append(Gtk.SeparatorMenuItem())
+        self.moon_item = Gtk.MenuItem(label="")
+        self.moon_item.set_sensitive(False)
+        menu.append(self.moon_item)
+
+        quit_item = Gtk.MenuItem(label="Quit")
+        quit_item.connect("activate", lambda _i: self.close())
+        menu.append(quit_item)
+        menu.show_all()
+        return menu
+
+    def set_dark(self, dark):
+        self.cfg["dark"] = bool(dark)
+        if self.dark_item.get_active() != self.cfg["dark"]:
+            self.dark_item.set_active(self.cfg["dark"])
+        self.schedule_save()
+        self.queue_draw()
+
+    def on_toggle_seconds(self, item):
+        self.cfg["show_seconds"] = item.get_active()
+        self.schedule_save()
+        self.tick()
+
+    def on_toggle_on_top(self, item):
+        self.cfg["on_top"] = item.get_active()
+        self.apply_layer()
+        self.schedule_save()
+
+    def on_toggle_autostart(self, item):
+        if item.get_active():
+            os.makedirs(os.path.dirname(AUTOSTART_PATH), exist_ok=True)
+            with open(AUTOSTART_PATH, "w") as f:
+                f.write(
+                    "[Desktop Entry]\nType=Application\nName=AClock\n"
+                    "Comment=24-hour analog clock widget\n"
+                    f"Exec=/usr/bin/env python3 {os.path.abspath(__file__)}\n"
+                    "Icon=clock\nX-GNOME-Autostart-enabled=true\n"
+                )
+        elif os.path.exists(AUTOSTART_PATH):
+            os.remove(AUTOSTART_PATH)
+
+    # ---- events
+
+    def tick(self):
+        self.queue_draw()
+        now = datetime.now()
+        if self.cfg["show_seconds"]:
+            delay = 1000 - now.microsecond // 1000
+        else:
+            delay = (60 - now.second) * 1000 - now.microsecond // 1000
+        GLib.timeout_add(max(20, delay), self.tick)
+        return False
+
+    def on_draw(self, _widget, cr):
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        size = min(self.get_allocated_width(), self.get_allocated_height())
+        draw_clock(cr, size, datetime.now().astimezone(), self.cfg["dark"],
+                   self.cfg["show_seconds"], self.hover)
+        return False
+
+    def on_button_press(self, _widget, event):
+        if event.type != Gdk.EventType.BUTTON_PRESS:
+            return False
+        size = self.get_allocated_width()
+        rects = control_rects(size)
+        if event.button == 1:
+            if self.hover and inside(rects["toggle"], event.x, event.y):
+                self.set_dark(not self.cfg["dark"])
+            elif self.hover and inside(rects["grip"], event.x, event.y):
+                self.begin_resize_drag(Gdk.WindowEdge.SOUTH_EAST, event.button,
+                                       int(event.x_root), int(event.y_root), event.time)
+            else:
+                self.begin_move_drag(event.button, int(event.x_root),
+                                     int(event.y_root), event.time)
+            return True
+        if event.button == 3:
+            phase = moon_phase()
+            self.moon_item.set_label(
+                f"{moon_phase_name(phase)} ({moon_illumination(phase) * 100:.0f}% lit)")
+            self.menu.popup_at_pointer(event)
+            return True
+        return False
+
+    def on_scroll(self, _widget, event):
+        step = max(6, int(self.cfg["size"] * 0.06))
+        if event.direction == Gdk.ScrollDirection.UP:
+            self.set_clock_size(self.cfg["size"] + step)
+        elif event.direction == Gdk.ScrollDirection.DOWN:
+            self.set_clock_size(self.cfg["size"] - step)
+        elif event.direction == Gdk.ScrollDirection.SMOOTH:
+            _ok, _dx, dy = event.get_scroll_deltas()
+            if dy:
+                self.set_clock_size(self.cfg["size"] - dy * step)
+        return True
+
+    def on_enter(self, *_args):
+        self.hover = True
+        self.queue_draw()
+
+    def on_leave(self, _widget, event):
+        if event.detail != Gdk.NotifyType.INFERIOR:
+            self.hover = False
+            self.queue_draw()
+
+    def on_key(self, _widget, event):
+        key = Gdk.keyval_name(event.keyval).lower()
+        if key == "d":
+            self.set_dark(not self.cfg["dark"])
+        elif key in ("q", "escape"):
+            self.close()
+        elif key in ("plus", "equal", "kp_add"):
+            self.set_clock_size(self.cfg["size"] + 20)
+        elif key in ("minus", "kp_subtract"):
+            self.set_clock_size(self.cfg["size"] - 20)
+        return True
+
+    def on_configure(self, _widget, event):
+        # Fires during moves and resizes; snap once things settle.
+        size = min(event.width, event.height)
+        if size != self.cfg["size"]:
+            self.cfg["size"] = int(size)
+        self.schedule_snap()
+        return False
+
+    def on_destroy(self, *_args):
+        if self.save_timer:
+            GLib.source_remove(self.save_timer)
+        save_config(self.cfg)
+        Gtk.main_quit()
+
+
+def render_png(path, size=300, dark=True, when=None):
+    """Write a still image of the clock, for previews and tests."""
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    cr = cairo.Context(surface)
+    draw_clock(cr, size, when or datetime.now().astimezone(), dark, True, hover=True)
+    surface.write_to_png(path)
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--png":
+        render_png(sys.argv[2], dark="--light" not in sys.argv)
+        return
+    win = ClockWindow()
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
