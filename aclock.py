@@ -62,6 +62,7 @@ THEMES = {
         "moon_lit": (0.95, 0.93, 0.82, 1.0),
         "moon_dark": (0.22, 0.24, 0.30, 1.0),
         "ui": (0.85, 0.87, 0.92, 0.85),
+        "watermark": (0.85, 0.87, 0.92, 0.28),
     },
     "light": {
         "face": (0.97, 0.97, 0.95, 0.94),
@@ -77,6 +78,7 @@ THEMES = {
         "moon_lit": (0.98, 0.96, 0.85, 1.0),
         "moon_dark": (0.35, 0.37, 0.44, 1.0),
         "ui": (0.20, 0.21, 0.26, 0.85),
+        "watermark": (0.20, 0.21, 0.26, 0.28),
     },
 }
 
@@ -229,6 +231,10 @@ def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False):
     # Moon phase in the upper part of the face.
     phase = moon_phase(now.astimezone(timezone.utc))
     draw_moon(cr, cx, cy - r * 0.36, r * 0.11, phase, theme)
+
+    # Very small, faint maker's mark just below the moon.
+    centered_text(cr, "HoboChocolate", cx, cy - r * 0.19, max(4.0, size * 0.026),
+                  theme["watermark"])
 
     # Tiny digital clock in the lower part.
     digital = now.strftime("%H:%M:%S" if show_seconds else "%H:%M")
