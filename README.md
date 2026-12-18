@@ -41,3 +41,7 @@ To take it out of the menu again (this also stops it starting at login):
 - **Quit:** `Q`, `Esc`, or Quit in the menu.
 
 The two icons in the corners only show while the mouse is over the clock. The clock sits below normal windows unless you tick "Always on top". Settings and position are saved in `~/.config/aclock/config.json`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
