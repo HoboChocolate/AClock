@@ -14,7 +14,23 @@ The hour hand goes round once a day, with midnight (0) at the top and noon at th
 python3 aclock.py
 ```
 
-It needs only what Linux Mint already ships (Python 3, GTK 3, PyGObject and pycairo). Run `./install.sh` once to add it to the app menu.
+It needs only what Linux Mint already ships (Python 3, GTK 3, PyGObject and pycairo).
+
+## Put it in the menu
+
+```bash
+./install.sh
+```
+
+That adds AClock to the app menu under Accessories, with its own icon, so you can start it from there whenever you need it.
+
+The clock sits below your windows, so it is easy to forget it is already running. Click the menu entry a second time and it won't start another clock — the one you already have lifts above your windows for a few seconds so you can see where it is, then settles back down.
+
+To take it out of the menu again (this also stops it starting at login):
+
+```bash
+./install.sh --uninstall
+```
 
 ## Using it
 

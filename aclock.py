@@ -14,9 +14,11 @@ Mouse and keys:
   Q or Esc                quit
 """
 
+import fcntl
 import json
 import math
 import os
+import signal
 import sys
 from datetime import datetime, timezone
 
@@ -31,11 +33,14 @@ APP_NAME = "AClock"
 CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "aclock")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 AUTOSTART_PATH = os.path.join(GLib.get_user_config_dir(), "autostart", "aclock.desktop")
+ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.svg")
+LOCK_PATH = os.path.join(GLib.get_user_runtime_dir(), "aclock.lock")
 
 MIN_SIZE = 110
 MAX_SIZE = 900
 SNAP_DISTANCE = 48  # px from a screen edge at which the clock snaps to it
 SNAP_MARGIN = 8     # gap left between the clock and the screen edge
+FLASH_SECONDS = 4   # how long a second launch lifts the clock above the windows
 
 DEFAULTS = {
     "size": 220,
@@ -304,6 +309,44 @@ def draw_controls(cr, size, dark, theme):
 # ---------------------------------------------------------------- config
 
 
+def claim_single_instance():
+    """Take the lock that says this process is *the* AClock.
+
+    Returns the open lock file on success; the caller must keep a reference to
+    it, because closing the file drops the lock. If another AClock already
+    holds it, poke that one to show itself and return None.
+
+    The clock normally sits below every window, so it is easy to forget it is
+    running and start it again from the menu. Two of them would then sit on
+    top of each other, both writing ~/.config/aclock/config.json, and whichever
+    quit last would overwrite the other's position and size.
+    """
+    f = open(LOCK_PATH, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.seek(0)
+        pid = f.read().strip()
+        f.close()
+        # Check the pid really is an AClock before signalling it. Pids get
+        # reused, and the default action for SIGUSR1 is to kill, so a stale
+        # number here could take down somebody else's process.
+        try:
+            with open(f"/proc/{int(pid)}/cmdline", "rb") as proc:
+                marker = os.path.basename(os.path.abspath(__file__)).encode()
+                is_aclock = marker in proc.read()
+            if is_aclock:
+                os.kill(int(pid), signal.SIGUSR1)
+        except (ValueError, OSError):
+            pass  # gone, unreadable, or not ours: just stand down
+        return None
+    f.seek(0)
+    f.truncate()
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+    return f
+
+
 def load_config():
     cfg = dict(DEFAULTS)
     try:
@@ -338,6 +381,7 @@ class ClockWindow(Gtk.Window):
         self.hover = False
         self.snap_timer = None
         self.save_timer = None
+        self.flash_timer = None
 
         self.set_decorated(False)
         self.set_app_paintable(True)
@@ -397,6 +441,25 @@ class ClockWindow(Gtk.Window):
     def apply_layer(self):
         self.set_keep_above(self.cfg["on_top"])
         self.set_keep_below(not self.cfg["on_top"])
+
+    def flash_to_front(self, *_args):
+        """Somebody launched AClock while it was already running.
+
+        Rather than start a second clock, lift this one above the windows for
+        a few seconds so they can see where it is, then put it back.
+        """
+        self.set_keep_below(False)
+        self.set_keep_above(True)
+        self.present()
+        if self.flash_timer is not None:
+            GLib.source_remove(self.flash_timer)
+        self.flash_timer = GLib.timeout_add_seconds(FLASH_SECONDS, self.end_flash)
+        return GLib.SOURCE_CONTINUE  # stay subscribed to the signal
+
+    def end_flash(self):
+        self.flash_timer = None
+        self.apply_layer()
+        return GLib.SOURCE_REMOVE
 
     def workarea(self):
         display = Gdk.Display.get_default()
@@ -560,7 +623,8 @@ class ClockWindow(Gtk.Window):
                     "[Desktop Entry]\nType=Application\nName=AClock\n"
                     "Comment=24-hour analog clock widget\n"
                     f"Exec=/usr/bin/env python3 {os.path.abspath(__file__)}\n"
-                    "Icon=clock\nX-GNOME-Autostart-enabled=true\n"
+                    f"Icon={ICON_PATH}\n"
+                    "StartupNotify=false\nX-GNOME-Autostart-enabled=true\n"
                 )
         elif os.path.exists(AUTOSTART_PATH):
             os.remove(AUTOSTART_PATH)
@@ -669,9 +733,16 @@ def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--png":
         render_png(sys.argv[2], dark="--light" not in sys.argv)
         return
+    lock = claim_single_instance()
+    if lock is None:
+        print("AClock is already running.", file=sys.stderr)
+        return
+
     win = ClockWindow()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, win.flash_to_front)
     win.show_all()
     Gtk.main()
+    lock.close()
 
 
 if __name__ == "__main__":
