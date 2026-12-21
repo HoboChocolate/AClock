@@ -70,6 +70,50 @@ longitude. "Night band follows the sun" in the menu turns it off, which gives
 the plain 18:00 to 06:00 band back. Far enough north or south the band fills
 the whole dial through polar night, and disappears under the midnight sun.
 
+## Watching for the aurora
+
+When the northern lights are likely, the whole face flashes green for a couple
+of seconds every thirty seconds, and the clock lifts above your windows so you
+can actually see it. Click the face to say you've seen it and the flashing
+stops. It won't nag again until the sky quietens down and a fresh episode
+starts.
+
+Billings sits near 53 degrees geomagnetic latitude, so aurora directly overhead
+is a once-in-years event. Waiting for that would mean never flashing. NOAA
+notes a bright aurora can be seen from as much as 1000 km away without being
+overhead, so what this actually asks is whether the auroral oval is alight
+anywhere in the stretch of sky you can see to the north — about nine degrees of
+latitude.
+
+The data is NOAA's OVATION model, which forecasts 30 to 90 minutes ahead. That
+lead time is how long the solar wind takes to cross from the satellite at L1 to
+the Earth, which is as much warning as anyone gets. The grid is nearly a
+megabyte, so it is only fetched when the much smaller Kp feed says the field is
+disturbed enough to be worth looking, and only ever after dark where you are.
+On a quiet night that is a few kilobytes every ten minutes.
+
+To rehearse the alert without waiting for a storm:
+
+```bash
+python3 aclock.py --test-alert
+```
+
+Settings in `~/.config/aclock/config.json`:
+
+| setting | default | what it does |
+| --- | --- | --- |
+| `aurora_alerts` | `true` | the whole feature; also in the right-click menu |
+| `aurora_probability` | `25` | chance in the corridor that earns a flash |
+| `aurora_reach_deg` | `9` | how far north to look, in degrees |
+| `aurora_gate_kp` | `4.0` | below this Kp, don't fetch the big grid |
+| `aurora_poll_minutes` | `10` | how often to check, after dark only |
+
+Raise `aurora_probability` if it cries wolf, lower it if you miss one. The
+right-click menu shows the current reading so you can see what it's seeing.
+
+This is the only part of AClock that touches the network. If it can't reach
+NOAA it stays quiet and the clock carries on as normal.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

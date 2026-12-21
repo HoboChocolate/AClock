@@ -20,6 +20,9 @@ Mouse and keys:
   right-click             menu with all options
   D                       toggle light/dark
   Q or Esc                quit
+  click the face          acknowledge an aurora alert and stop the flashing
+
+Run with --test-alert to rehearse the aurora alert.
 """
 
 import fcntl
@@ -28,6 +31,8 @@ import math
 import os
 import signal
 import sys
+import threading
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import cairo
@@ -62,6 +67,12 @@ DEFAULTS = {
     "latitude": 45.7833,
     "longitude": -108.5007,
     "real_night": True,
+    # Aurora watch. Off the dial unless something is actually happening.
+    "aurora_alerts": True,
+    "aurora_probability": 25,   # chance in the corridor that earns a flash
+    "aurora_reach_deg": 9,      # how far north to look: ~1000 km, see below
+    "aurora_gate_kp": 4.0,      # below this, don't bother with the big file
+    "aurora_poll_minutes": 10,
 }
 
 # Colours as (r, g, b, a) with 0..1 components.
@@ -78,6 +89,7 @@ THEMES = {
         "digital": (0.70, 0.85, 1.00, 1.0),
         "night": (0.06, 0.07, 0.10, 0.85),
         "twilight": (0.06, 0.07, 0.10, 0.45),
+        "aurora": (0.18, 0.95, 0.45, 0.30),
         "moon_lit": (0.95, 0.93, 0.82, 1.0),
         "moon_dark": (0.22, 0.24, 0.30, 1.0),
         "ui": (0.85, 0.87, 0.92, 0.85),
@@ -95,6 +107,7 @@ THEMES = {
         "digital": (0.10, 0.35, 0.65, 1.0),
         "night": (0.80, 0.82, 0.88, 0.70),
         "twilight": (0.80, 0.82, 0.88, 0.37),
+        "aurora": (0.10, 0.70, 0.33, 0.30),
         "moon_lit": (0.98, 0.96, 0.85, 1.0),
         "moon_dark": (0.35, 0.37, 0.44, 1.0),
         "ui": (0.20, 0.21, 0.26, 0.85),
@@ -245,6 +258,103 @@ def night_arc(now, lat, lon):
     return result
 
 
+# ------------------------------------------------------------- the aurora
+#
+# NOAA publishes the OVATION model as a grid of "chance of seeing aurora" per
+# degree of latitude and longitude, refreshed every few minutes and forecast
+# 30 to 90 minutes out. That lead time is how long the solar wind takes to
+# cross from the satellite at L1 to the Earth, so it is as much warning as
+# anyone gets.
+#
+# Billings sits near 53 degrees geomagnetic latitude, so aurora directly
+# overhead is a once-in-years event and waiting for it would mean never
+# flashing. But NOAA notes a bright aurora can be seen from as much as 1000 km
+# away without being overhead, which is about nine degrees of latitude. So the
+# question this asks is not "is it above me" but "is the oval alight anywhere
+# in the stretch of sky I can see to the north".
+#
+# The grid is nearly a megabyte, so it is only fetched when the much smaller
+# Kp feed says the field is disturbed enough to be worth looking.
+
+OVATION_URL = "https://services.swpc.noaa.gov/json/ovation_aurora_latest.json"
+KP_URL = "https://services.swpc.noaa.gov/json/planetary_k_index_1m.json"
+HTTP_TIMEOUT = 20
+USER_AGENT = "AClock/1.0 (+https://hobochocolate.com)"
+LONGITUDE_SPREAD = 3    # degrees either side: the view north is wide
+
+
+def _fetch_json(url):
+    """Fetch and parse, or return None. Never raises: this runs unattended."""
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
+            if response.status != 200:
+                return None
+            return json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def latest_kp():
+    """The most recent estimated Kp, or None if the feed can't be read."""
+    rows = _fetch_json(KP_URL)
+    if not isinstance(rows, list) or not rows:
+        return None
+    for row in reversed(rows):
+        try:
+            return float(row["estimated_kp"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def aurora_outlook(lat, lon, reach_deg):
+    """Best chance of aurora in the sky to the north, as a percentage.
+
+    Returns (best, overhead, observed_at) or None. `best` is the highest
+    chance anywhere in the corridor from here to `reach_deg` north of here;
+    `overhead` is the chance at this exact spot, which will usually be lower.
+    """
+    grid = _fetch_json(OVATION_URL)
+    if not isinstance(grid, dict):
+        return None
+    cells = grid.get("coordinates")
+    if not isinstance(cells, list) or not cells:
+        return None
+
+    east = round(lon) % 360          # the grid counts longitude 0..359 east
+    south, north = round(lat), round(lat) + reach_deg
+    best = overhead = 0
+    for cell in cells:
+        try:
+            cell_lon, cell_lat, chance = cell
+        except (TypeError, ValueError):
+            continue
+        if abs(((cell_lon - east + 180) % 360) - 180) > LONGITUDE_SPREAD:
+            continue
+        if not south <= cell_lat <= north:
+            continue
+        if chance > best:
+            best = chance
+        if cell_lat == south and chance > overhead:
+            overhead = chance
+    return best, overhead, grid.get("Observation Time")
+
+
+def is_dark(now, place):
+    """True when the sun is properly down where the clock is."""
+    if place is None:
+        return False
+    arc = night_arc(now, *place)
+    if arc == ALWAYS_DOWN:
+        return True
+    if arc == ALWAYS_UP:
+        return False
+    _sunset, dusk, dawn, _sunrise = arc
+    hour = now.hour + now.minute / 60
+    return ((hour - dusk) % 24) < ((dawn - dusk) % 24)
+
+
 def set_rgba(cr, rgba):
     cr.set_source_rgba(*rgba)
 
@@ -331,7 +441,7 @@ def _band(cr, cx, cy, r_out, r_in, h_from, h_to, colour, whole=False):
 
 
 def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False,
-               place=None):
+               place=None, aurora=False):
     """Draw the whole clock into a size x size area. Used by the window and tests."""
     theme = THEMES["dark" if dark else "light"]
     cx = cy = size / 2
@@ -421,6 +531,14 @@ def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False,
 
     if hover:
         draw_controls(cr, size, dark, theme)
+
+    # Aurora alert: wash the whole face green. Last, so it sits over the
+    # hands and the numbers and is unmistakable from across the room.
+    if aurora:
+        cr.new_path()
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        set_rgba(cr, theme["aurora"])
+        cr.fill()
 
 
 def control_rects(size):
@@ -540,6 +658,16 @@ class ClockWindow(Gtk.Window):
         self.save_timer = None
         self.flash_timer = None
 
+        # Aurora watch. `alerting` means conditions are met and unacknowledged;
+        # `lit` is the brief green wash, switched on and off by the flasher.
+        self.aurora_alerting = False
+        self.aurora_acked = False
+        self.aurora_lit = False
+        self.aurora_best = None
+        self.aurora_seen = None
+        self.aurora_busy = False
+        self.aurora_flash_timer = None
+
         self.set_decorated(False)
         self.set_app_paintable(True)
         self.set_skip_taskbar_hint(True)
@@ -592,6 +720,7 @@ class ClockWindow(Gtk.Window):
 
         self.menu = self.build_menu()
         self.tick()
+        self.start_aurora_watch()
 
     # ---- layout helpers
 
@@ -609,6 +738,12 @@ class ClockWindow(Gtk.Window):
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             return None
         return lat, lon
+
+    def on_toggle_aurora(self, item):
+        self.cfg["aurora_alerts"] = item.get_active()
+        self.schedule_save()
+        if not item.get_active() and self.aurora_alerting:
+            self.end_aurora_alert()
 
     def on_toggle_real_night(self, item):
         self.cfg["real_night"] = item.get_active()
@@ -633,6 +768,111 @@ class ClockWindow(Gtk.Window):
 
         return (f"Sunset {hm(sunset)}, sunrise {hm(sunrise)} "
                 f"(dark {hm(dusk)} to {hm(dawn)})")
+
+    # ---------------------------------------------------------- aurora
+
+    def start_aurora_watch(self):
+        """Kick off the polling loop. Safe to call whether or not it's on."""
+        GLib.timeout_add_seconds(20, self.poll_aurora)   # a beat after startup
+
+    def poll_aurora(self):
+        """Decide whether to go and look, then reschedule. Never blocks."""
+        minutes = max(2, int(self.cfg.get("aurora_poll_minutes", 10)))
+        GLib.timeout_add_seconds(minutes * 60, self.poll_aurora)
+
+        place = self.place()
+        if (not self.cfg.get("aurora_alerts", True) or place is None
+                or self.aurora_busy):
+            return GLib.SOURCE_REMOVE
+        # No point looking in daylight: the aurora may be there, but it isn't
+        # going to be seen, and this saves a round trip every ten minutes.
+        if not is_dark(datetime.now().astimezone(), place):
+            return GLib.SOURCE_REMOVE
+
+        self.aurora_busy = True
+        threading.Thread(target=self._aurora_worker, args=(place,),
+                         daemon=True).start()
+        return GLib.SOURCE_REMOVE
+
+    def _aurora_worker(self, place):
+        """Runs off the main loop, so a slow network never freezes the clock."""
+        result = None
+        try:
+            kp = latest_kp()
+            gate = float(self.cfg.get("aurora_gate_kp", 4.0))
+            # The grid is nearly a megabyte. Only reach for it when the field
+            # is disturbed enough that the answer might be yes.
+            if kp is not None and kp >= gate:
+                result = aurora_outlook(
+                    place[0], place[1],
+                    int(self.cfg.get("aurora_reach_deg", 9)))
+        except Exception:
+            result = None
+        GLib.idle_add(self._aurora_result, result)
+
+    def _aurora_result(self, result):
+        self.aurora_busy = False
+        threshold = float(self.cfg.get("aurora_probability", 25))
+        best = result[0] if result else 0
+        self.aurora_best = best if result else None
+        self.aurora_seen = result[2] if result else None
+
+        if best >= threshold:
+            if not self.aurora_acked and not self.aurora_alerting:
+                self.begin_aurora_alert()
+        else:
+            # Quiet again: stand down and re-arm for the next one.
+            self.aurora_acked = False
+            if self.aurora_alerting:
+                self.end_aurora_alert()
+        return GLib.SOURCE_REMOVE
+
+    def begin_aurora_alert(self):
+        self.aurora_alerting = True
+        # The clock normally sits under everything, where a flash would go
+        # unseen. Lift it for as long as the alert stands.
+        self.set_keep_below(False)
+        self.set_keep_above(True)
+        self.aurora_flash()
+
+    def end_aurora_alert(self):
+        self.aurora_alerting = False
+        self.aurora_lit = False
+        if self.aurora_flash_timer is not None:
+            GLib.source_remove(self.aurora_flash_timer)
+            self.aurora_flash_timer = None
+        self.apply_layer()
+        self.queue_draw()
+
+    def aurora_flash(self):
+        """Green for a moment, every thirty seconds, until acknowledged."""
+        if not self.aurora_alerting:
+            self.aurora_flash_timer = None
+            return GLib.SOURCE_REMOVE
+        self.aurora_lit = True
+        self.queue_draw()
+        GLib.timeout_add_seconds(2, self._aurora_unlight)
+        self.aurora_flash_timer = GLib.timeout_add_seconds(30, self.aurora_flash)
+        return GLib.SOURCE_REMOVE
+
+    def _aurora_unlight(self):
+        self.aurora_lit = False
+        self.queue_draw()
+        return GLib.SOURCE_REMOVE
+
+    def acknowledge_aurora(self):
+        """Seen it. Stay quiet until this episode passes and a new one starts."""
+        self.aurora_acked = True
+        self.end_aurora_alert()
+
+    def aurora_label(self):
+        if not self.cfg.get("aurora_alerts", True):
+            return "Aurora watch is off"
+        if self.place() is None:
+            return "Aurora watch needs your latitude and longitude"
+        if self.aurora_best is None:
+            return "Aurora: quiet, or not checked yet"
+        return f"Aurora: {self.aurora_best:.0f}% chance in the sky to the north"
 
     def apply_layer(self):
         self.set_keep_above(self.cfg["on_top"])
@@ -752,6 +992,11 @@ class ClockWindow(Gtk.Window):
         sec.connect("toggled", self.on_toggle_seconds)
         menu.append(sec)
 
+        self.aurora_item = Gtk.CheckMenuItem(label="Watch for the aurora")
+        self.aurora_item.set_active(self.cfg.get("aurora_alerts", True))
+        self.aurora_item.connect("toggled", self.on_toggle_aurora)
+        menu.append(self.aurora_item)
+
         self.night_item = Gtk.CheckMenuItem(label="Night band follows the sun")
         self.night_item.set_active(self.cfg.get("real_night", True))
         self.night_item.connect("toggled", self.on_toggle_real_night)
@@ -796,6 +1041,10 @@ class ClockWindow(Gtk.Window):
         self.sun_item = Gtk.MenuItem(label="")
         self.sun_item.set_sensitive(False)
         menu.append(self.sun_item)
+
+        self.aurora_status = Gtk.MenuItem(label="")
+        self.aurora_status.set_sensitive(False)
+        menu.append(self.aurora_status)
 
         quit_item = Gtk.MenuItem(label="Quit")
         quit_item.connect("activate", lambda _i: self.close())
@@ -852,7 +1101,8 @@ class ClockWindow(Gtk.Window):
         cr.set_operator(cairo.OPERATOR_OVER)
         size = min(self.get_allocated_width(), self.get_allocated_height())
         draw_clock(cr, size, datetime.now().astimezone(), self.cfg["dark"],
-                   self.cfg["show_seconds"], self.hover, place=self.place())
+                   self.cfg["show_seconds"], self.hover, place=self.place(),
+                   aurora=self.aurora_lit)
         return False
 
     def on_button_press(self, _widget, event):
@@ -861,6 +1111,13 @@ class ClockWindow(Gtk.Window):
         size = self.get_allocated_width()
         rects = control_rects(size)
         if event.button == 1:
+            # While the aurora alert is up, a click on the face means "seen
+            # it" rather than the start of a drag. The controls still work.
+            if (self.aurora_alerting
+                    and not (self.hover and (inside(rects["toggle"], event.x, event.y)
+                                             or inside(rects["grip"], event.x, event.y)))):
+                self.acknowledge_aurora()
+                return True
             if self.hover and inside(rects["toggle"], event.x, event.y):
                 self.set_dark(not self.cfg["dark"])
             elif self.hover and inside(rects["grip"], event.x, event.y):
@@ -875,6 +1132,7 @@ class ClockWindow(Gtk.Window):
             self.moon_item.set_label(
                 f"{moon_phase_name(phase)} ({moon_illumination(phase) * 100:.0f}% lit)")
             self.sun_item.set_label(self.sun_label())
+            self.aurora_status.set_label(self.aurora_label())
             self.menu.popup_at_pointer(event)
             return True
         return False
@@ -947,6 +1205,10 @@ def main():
 
     win = ClockWindow()
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, win.flash_to_front)
+    if "--test-alert" in sys.argv:
+        # Rehearse the aurora alert without waiting months for a real storm.
+        win.aurora_best = 42
+        GLib.timeout_add_seconds(2, win.begin_aurora_alert)
     win.show_all()
     Gtk.main()
     lock.close()
