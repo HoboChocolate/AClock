@@ -92,8 +92,15 @@ always the one without.
 
 The time zone is what makes it a world clock rather than four copies of your
 own: a clock labelled Reykjavik shows Reykjavik's time, and its night band is
-Reykjavik's night. Leave the zone blank and the clock uses this machine's
-time. Use an ordinary IANA name:
+Reykjavik's night. Leave it blank and the clock uses this machine's time.
+
+The zone is a dropdown of every zone the machine knows, with your own at the
+top. You can type into it to search: "denver" finds America/Denver without
+your having to know it lives under America. Abbreviations like PST are
+refused, with a pointer to the right name. They are offsets rather than
+places, and the ones the system does accept, MST and EST among them, are
+frozen: a clock set to MST would be right today and an hour out from March to
+November.
 
 | City | Latitude | Longitude | Time zone |
 | --- | --- | --- | --- |

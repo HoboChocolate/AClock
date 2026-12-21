@@ -36,7 +36,7 @@ import time
 import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, available_timezones
 
 import cairo
 import gi
@@ -1033,6 +1033,103 @@ class ClockWindow(Gtk.Window):
 
     # ---------------------------------------------------- the city dialog
 
+    # Abbreviations are offsets, not places, and several mean two different
+    # things depending on which side of the world you are on. So these are
+    # only ever suggested, never quietly substituted.
+    ZONE_HINTS = {
+        "pst": "America/Los_Angeles", "pdt": "America/Los_Angeles",
+        "pacific": "America/Los_Angeles",
+        "mst": "America/Denver", "mdt": "America/Denver",
+        "mountain": "America/Denver",
+        "cst": "America/Chicago", "cdt": "America/Chicago",
+        "central": "America/Chicago",
+        "est": "America/New_York", "edt": "America/New_York",
+        "eastern": "America/New_York",
+        "akst": "America/Anchorage", "hst": "Pacific/Honolulu",
+        "gmt": "Etc/GMT", "utc": "UTC", "bst": "Europe/London",
+        "cet": "Europe/Paris", "cest": "Europe/Paris",
+        "ist": "Asia/Kolkata", "jst": "Asia/Tokyo", "aest": "Australia/Sydney",
+    }
+
+    @staticmethod
+    def zone_hint(typed):
+        """A complaint about an abbreviation, or None if it isn't one.
+
+        Some of these, MST and EST among them, really are zone names the
+        system will accept. They are the wrong answer all the same: they are
+        frozen offsets that never move, so a clock set to MST would be right
+        today and an hour out from March to November. Steer to the real place.
+        """
+        key = typed.strip().lower().replace(" standard time", "") \
+                                   .replace(" daylight time", "").replace(" time", "")
+        if key in ("utc", "gmt"):
+            return None            # fixed on purpose, and sometimes wanted
+        suggestion = ClockWindow.ZONE_HINTS.get(key)
+        if not suggestion:
+            return None
+        return (f"{typed.strip()!r} is an offset, not a place, so it would "
+                f"never move for daylight saving. Use {suggestion} instead "
+                f"\u2014 start typing it and the list will find it.")
+
+    @staticmethod
+    def known_zones():
+        """Every time zone this machine knows, best-guess order.
+
+        The machine's own zone first, then the Americas, then the rest. Six
+        hundred names alphabetically is a long scroll when the one you want
+        is almost always close to home.
+        """
+        try:
+            zones = sorted(available_timezones())
+        except Exception:
+            return []
+        home = []
+        try:
+            with open("/etc/timezone") as f:
+                guess = f.read().strip()
+            if guess in zones:
+                home = [guess]
+        except OSError:
+            pass
+        return home + [z for z in zones if z not in home]
+
+    @staticmethod
+    def zone_matcher(completion, key, tree_iter, store):
+        """Match anywhere in the name, so "denver" finds America/Denver.
+
+        The built-in completion only matches from the start, which is useless
+        here: nobody types "America/" first.
+        """
+        value = store[tree_iter][0]
+        return key in value.lower().replace("_", " ") or key in value.lower()
+
+    def zone_chooser(self, value):
+        """A dropdown of every known zone that you can also type into."""
+        zones = self.known_zones()
+        if not zones:
+            entry = Gtk.Entry(text=str(value), width_chars=26,
+                              placeholder_text="Europe/Oslo")
+            return entry, entry
+
+        combo = Gtk.ComboBoxText.new_with_entry()
+        for zone in zones:
+            combo.append_text(zone)
+        entry = combo.get_child()
+        entry.set_text(str(value))
+        entry.set_width_chars(26)
+        entry.set_placeholder_text("type a city, or pick from the list")
+
+        store = Gtk.ListStore(str)
+        for zone in zones:
+            store.append([zone])
+        completion = Gtk.EntryCompletion()
+        completion.set_model(store)
+        completion.set_text_column(0)
+        completion.set_match_func(self.zone_matcher, store)
+        completion.set_minimum_key_length(2)
+        entry.set_completion(completion)
+        return combo, entry
+
     def city_dialog(self, title, name="", lat="", lon="", zone=""):
         """Ask for a city, its coordinates and its zone.
 
@@ -1047,8 +1144,7 @@ class ClockWindow(Gtk.Window):
         fields = {}
         rows = (("City", "name", str(name), "Reykjavik"),
                 ("Latitude", "lat", str(lat), "64.15     north is positive"),
-                ("Longitude", "lon", str(lon), "-21.94    west is negative"),
-                ("Time zone", "zone", str(zone), "Atlantic/Reykjavik  (blank: this machine)"))
+                ("Longitude", "lon", str(lon), "-21.94    west is negative"))
         for row, (label, key, value, hint) in enumerate(rows):
             grid.attach(Gtk.Label(label=label, halign=Gtk.Align.END), 0, row, 1, 1)
             entry = Gtk.Entry(text=value, placeholder_text=hint, width_chars=26)
@@ -1056,9 +1152,24 @@ class ClockWindow(Gtk.Window):
             grid.attach(entry, 1, row, 1, 1)
             fields[key] = entry
 
+        # The zone is a list rather than a box to type a name into. Nobody
+        # knows offhand that Pacific time is spelled America/Los_Angeles.
+        zone_row = len(rows)
+        grid.attach(Gtk.Label(label="Time zone", halign=Gtk.Align.END),
+                    0, zone_row, 1, 1)
+        chooser, zone_entry = self.zone_chooser(zone)
+        zone_entry.set_activates_default(True)
+        grid.attach(chooser, 1, zone_row, 1, 1)
+        fields["zone"] = zone_entry
+
+        hint = Gtk.Label(halign=Gtk.Align.START)
+        hint.set_markup("<small>Leave empty to use this machine's time. "
+                        "Type a city to search the list.</small>")
+        grid.attach(hint, 1, zone_row + 1, 1, 1)
+
         warning = Gtk.Label(label="")
         warning.set_line_wrap(True)
-        grid.attach(warning, 0, len(rows), 2, 1)
+        grid.attach(warning, 0, zone_row + 2, 2, 1)
         dialog.get_content_area().add(grid)
         dialog.show_all()
 
@@ -1099,12 +1210,15 @@ class ClockWindow(Gtk.Window):
 
         zone = text["zone"][:64]
         if zone:
+            steer = ClockWindow.zone_hint(zone)
+            if steer:
+                return None, steer
             try:
                 ZoneInfo(zone)
             except Exception:
-                return None, (f"This machine doesn't know the time zone "
-                              f"{zone!r}. Try something like Europe/Oslo, or "
-                              f"leave it empty to use this machine's time.")
+                return None, (f"{zone!r} isn't a time zone name. Pick one from "
+                              "the list, or leave it empty to use this "
+                              "machine's time.")
         return (text["name"][:24], numbers["lat"], numbers["lon"], zone), None
 
     def ask_for_new_clock(self):
