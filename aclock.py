@@ -33,6 +33,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -1065,36 +1066,46 @@ class ClockWindow(Gtk.Window):
             while True:
                 if dialog.run() != Gtk.ResponseType.OK:
                     return None
-                values = self.read_city_fields(fields)
+                values, complaint = self.read_city_fields(fields)
                 if values is not None:
                     return values
                 warning.set_markup(
-                    "<small>Latitude is -90 to 90 and longitude -180 to 180, "
-                    "numbers only, so 45.78 rather than 45\u00b047'N. The time "
-                    "zone must be a name this machine knows, such as "
-                    "Europe/Oslo.</small>")
+                    "<small>\u26a0 " + GLib.markup_escape_text(complaint) + "</small>")
         finally:
             dialog.destroy()
 
     @staticmethod
     def read_city_fields(fields):
-        """Pull the four values out, or None if any of them doesn't hold up."""
-        try:
-            lat = float(fields["lat"].get_text().strip())
-            lon = float(fields["lon"].get_text().strip())
-        except ValueError:
-            return None
-        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-            return None
-        zone = fields["zone"].get_text().strip()[:64]
+        """Pull the four values out.
+
+        Returns (values, None) when they hold up, or (None, complaint) naming
+        the field at fault. Saying which one is wrong beats a general grumble
+        that leaves you guessing which box to look at.
+        """
+        text = {k: e.get_text().strip() for k, e in fields.items()}
+
+        numbers = {}
+        for key, label, limit in (("lat", "Latitude", 90), ("lon", "Longitude", 180)):
+            if not text[key]:
+                return None, f"{label} is empty."
+            try:
+                numbers[key] = float(text[key].replace(",", "."))
+            except ValueError:
+                return None, (f"{label} should be a plain number like "
+                              f"{'45.78' if limit == 90 else '-108.5'}, "
+                              f"not {text[key]!r}.")
+            if not -limit <= numbers[key] <= limit:
+                return None, f"{label} must be between -{limit} and {limit}."
+
+        zone = text["zone"][:64]
         if zone:
-            # Checked here rather than at drawing time, so a typo is caught
-            # while the person is still looking at the box they typed it in.
             try:
                 ZoneInfo(zone)
             except Exception:
-                return None
-        return fields["name"].get_text().strip()[:24], lat, lon, zone
+                return None, (f"This machine doesn't know the time zone "
+                              f"{zone!r}. Try something like Europe/Oslo, or "
+                              f"leave it empty to use this machine's time.")
+        return (text["name"][:24], numbers["lat"], numbers["lon"], zone), None
 
     def ask_for_new_clock(self):
         if len(self.app.windows) >= MAX_CLOCKS:
@@ -1103,7 +1114,16 @@ class ClockWindow(Gtk.Window):
         answer = self.city_dialog("Add another clock")
         if answer is None:
             return
-        self.app.new_clock(*answer)
+        # If building the window goes wrong, say so on screen. A traceback on
+        # stderr is no use to somebody who started the clock from the menu,
+        # and a button that silently does nothing is the worst of both.
+        try:
+            if self.app.new_clock(*answer) is None:
+                self.say("Couldn't add the clock. There may already be "
+                         f"{MAX_CLOCKS} of them.")
+        except Exception as problem:
+            traceback.print_exc()
+            self.say(f"Couldn't add the clock:\n\n{problem!r}")
 
     def ask_to_edit_clock(self):
         answer = self.city_dialog("This clock's city", self.cfg["name"],
@@ -1521,8 +1541,22 @@ class ClockApp:
         window = self.open_window(spec)
         corner = self.free_corner() or "bottom-right"
         GLib.idle_add(window.place_in_corner, corner)
+        # Clocks sit below every window, so a new one lands behind whatever is
+        # already open and looks for all the world like nothing happened.
+        # Lift it for a few seconds so you can see where it went.
+        GLib.idle_add(self._announce, window)
         self.schedule_save()
         return window
+
+    @staticmethod
+    def _announce(window):
+        """Show a newly made clock once.
+
+        flash_to_front is also a signal handler, so it returns SOURCE_CONTINUE;
+        handed straight to idle_add that would spin forever re-flashing.
+        """
+        window.flash_to_front()
+        return GLib.SOURCE_REMOVE
 
     def flash_to_front(self, *_args):
         """A second launch: show where all of them are, not just the first."""
