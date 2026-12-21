@@ -2,7 +2,7 @@
 
 A small 24-hour analog clock widget for the Linux Mint (Cinnamon) desktop.
 
-The hour hand goes round once a day, with midnight (0) at the top and noon at the bottom. The shaded band across the top of the dial marks night, 18:00 to 06:00. Inside the face there is a tiny digital clock, the date, and the current moon phase.
+The hour hand goes round once a day, with midnight (0) at the top and noon at the bottom. The shaded band across the top of the dial is the real night where you are, worked out from your latitude and longitude, so it shrinks and grows through the year. Inside the face there is a tiny digital clock, the date, and the current moon phase.
 
 | Dark | Light |
 | --- | --- |
@@ -41,6 +41,34 @@ To take it out of the menu again (this also stops it starting at login):
 - **Quit:** `Q`, `Esc`, or Quit in the menu.
 
 The two icons in the corners only show while the mouse is over the clock. The clock sits below normal windows unless you tick "Always on top". Settings and position are saved in `~/.config/aclock/config.json`.
+
+## Night follows the sun
+
+The band across the top of the dial is the real night where you are, not a
+fixed 18:00 to 06:00. It is worked out on the spot from your latitude and
+longitude, so nothing is fetched and it works offline.
+
+The darker core is the properly dark part, between the end of civil twilight in
+the evening and its start in the morning. The lighter shoulders either side are
+twilight itself, when the sun is down but the sky isn't finished with it.
+
+Over a year in Billings the band runs from about 8 hours at midsummer to about
+15 hours at midwinter. It also slides round the dial, because solar midnight is
+not clock midnight: daylight saving moves it an hour, and sitting west of the
+middle of your time zone moves it further.
+
+Right-click the clock and the menu shows today's times. To set your own place,
+edit `~/.config/aclock/config.json`:
+
+```json
+"latitude": 45.7833,
+"longitude": -108.5007
+```
+
+South of the equator is a negative latitude, west of Greenwich a negative
+longitude. "Night band follows the sun" in the menu turns it off, which gives
+the plain 18:00 to 06:00 band back. Far enough north or south the band fills
+the whole dial through polar night, and disappears under the midnight sun.
 
 ## License
 

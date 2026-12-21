@@ -4,6 +4,14 @@
 The hour hand goes round once a day, with midnight (0) at the top and noon at
 the bottom. The face also shows a tiny digital clock and the current moon phase.
 
+The shaded band across the top is the real night where you are, worked out from
+your latitude and longitude: it shrinks towards midsummer, grows towards
+midwinter, and slides round the dial as solar midnight drifts away from clock
+midnight. The darker core is the properly dark part, between civil dusk and
+civil dawn; the lighter shoulders either side of it are twilight. Set your
+place in ~/.config/aclock/config.json, or turn the whole thing off in the menu
+for a plain 18:00 to 06:00 band.
+
 Mouse and keys:
   drag with left button   move the clock (it snaps to screen corners and edges)
   scroll wheel            make it bigger or smaller
@@ -20,7 +28,7 @@ import math
 import os
 import signal
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import cairo
 import gi
@@ -49,6 +57,11 @@ DEFAULTS = {
     "dark": True,
     "show_seconds": True,
     "on_top": False,
+    # Where the clock is, for working out sunrise and sunset. Billings, MT.
+    # Negative longitude is west, negative latitude is south.
+    "latitude": 45.7833,
+    "longitude": -108.5007,
+    "real_night": True,
 }
 
 # Colours as (r, g, b, a) with 0..1 components.
@@ -64,6 +77,7 @@ THEMES = {
         "second": (0.95, 0.45, 0.30, 1.0),
         "digital": (0.70, 0.85, 1.00, 1.0),
         "night": (0.06, 0.07, 0.10, 0.55),
+        "twilight": (0.06, 0.07, 0.10, 0.28),
         "moon_lit": (0.95, 0.93, 0.82, 1.0),
         "moon_dark": (0.22, 0.24, 0.30, 1.0),
         "ui": (0.85, 0.87, 0.92, 0.85),
@@ -80,6 +94,7 @@ THEMES = {
         "second": (0.85, 0.25, 0.15, 1.0),
         "digital": (0.10, 0.35, 0.65, 1.0),
         "night": (0.80, 0.82, 0.88, 0.45),
+        "twilight": (0.80, 0.82, 0.88, 0.23),
         "moon_lit": (0.98, 0.96, 0.85, 1.0),
         "moon_dark": (0.35, 0.37, 0.44, 1.0),
         "ui": (0.20, 0.21, 0.26, 0.85),
@@ -116,6 +131,118 @@ def moon_illumination(phase):
 
 
 # ---------------------------------------------------------------- drawing
+
+
+# ---------------------------------------------------------------- the sun
+#
+# Where the sun is, worked out rather than looked up: the clock has no network
+# and this needs none. The standard sunrise equation, good to about a minute
+# at our latitudes. Two heights below the horizon matter here:
+#
+#   -0.833 deg  sunrise and sunset. Half a sun-width, plus the bend the
+#               atmosphere puts in the light, which is why the sun is already
+#               below the horizon when you watch it touch it.
+#   -6 deg      civil twilight: the end of usable daylight, roughly when the
+#               street lights come on. This is the "dark" people mean.
+
+J2000 = 2451545.0
+OBLIQUITY = math.radians(23.4397)
+SUNSET_ANGLE = math.radians(-0.833)
+CIVIL_ANGLE = math.radians(-6.0)
+
+ALWAYS_UP = "always_up"       # midnight sun: it never goes below that height
+ALWAYS_DOWN = "always_down"   # polar night: it never climbs to it
+
+
+def _julian_day(dt):
+    """Julian day number for an aware UTC datetime."""
+    a = (14 - dt.month) // 12
+    y = dt.year + 4800 - a
+    m = dt.month + 12 * a - 3
+    jdn = (dt.day + (153 * m + 2) // 5 + 365 * y + y // 4 - y // 100
+           + y // 400 - 32045)
+    return jdn + (dt.hour - 12) / 24 + dt.minute / 1440 + dt.second / 86400
+
+
+def _from_julian(jd):
+    return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(days=jd - 2440587.5)
+
+
+def sun_events(day, lat, lon, angle=SUNSET_ANGLE):
+    """When the sun crosses `angle` on `day`, as aware UTC datetimes.
+
+    Returns (rising, setting), or ALWAYS_UP / ALWAYS_DOWN where it doesn't
+    cross at all, which happens near the poles.
+    """
+    n = round(_julian_day(datetime(day.year, day.month, day.day, 12,
+                                   tzinfo=timezone.utc)) - J2000 - 0.0008)
+    mean_noon = n + 0.0008 - lon / 360.0
+
+    # Where the sun is along its orbit, and how far that puts it off a circle.
+    M = math.radians((357.5291 + 0.98560028 * mean_noon) % 360)
+    centre = (1.9148 * math.sin(M) + 0.0200 * math.sin(2 * M)
+              + 0.0003 * math.sin(3 * M))
+    lam = math.radians((math.degrees(M) + centre + 180 + 102.9372) % 360)
+
+    # Solar noon, which is not clock noon: it drifts through the year and with
+    # how far you sit from the middle of your time zone.
+    transit = (J2000 + mean_noon + 0.0053 * math.sin(M)
+               - 0.0069 * math.sin(2 * lam))
+    decl = math.asin(math.sin(lam) * math.sin(OBLIQUITY))
+
+    phi = math.radians(lat)
+    cos_w = ((math.sin(angle) - math.sin(phi) * math.sin(decl))
+             / (math.cos(phi) * math.cos(decl)))
+    if cos_w > 1:
+        return ALWAYS_DOWN
+    if cos_w < -1:
+        return ALWAYS_UP
+    w = math.degrees(math.acos(cos_w))
+    return _from_julian(transit - w / 360.0), _from_julian(transit + w / 360.0)
+
+
+def _local_hour(dt_utc, reference):
+    """A UTC instant as hours past midnight in the clock's own time zone."""
+    local = dt_utc.astimezone(reference.tzinfo)
+    return local.hour + local.minute / 60 + local.second / 3600
+
+
+_night_cache = {}
+
+
+def night_arc(now, lat, lon):
+    """The dark part of today, as hours past local midnight.
+
+    Returns (sunset, dusk, dawn, sunrise) where dusk and dawn bound the part
+    that is properly dark, or ALWAYS_UP (no night at all) or ALWAYS_DOWN (dark
+    the whole way round). Worked out once a day and remembered, since it only
+    changes at midnight.
+    """
+    key = (now.date(), round(lat, 4), round(lon, 4), now.utcoffset())
+    if key in _night_cache:
+        return _night_cache[key]
+
+    day = now.date()
+    horizon = sun_events(day, lat, lon, SUNSET_ANGLE)
+    if horizon in (ALWAYS_UP, ALWAYS_DOWN):
+        result = horizon
+    else:
+        rise, set_ = horizon
+        civil = sun_events(day, lat, lon, CIVIL_ANGLE)
+        if civil is ALWAYS_UP:
+            # The sun sets but never gets 6 degrees down: twilight all night,
+            # no properly dark core. Collapse it to nothing.
+            dusk = dawn = (_local_hour(set_, now) + _local_hour(rise, now) + 24) / 2
+        elif civil is ALWAYS_DOWN:
+            dusk, dawn = _local_hour(set_, now), _local_hour(rise, now)
+        else:
+            civil_rise, civil_set = civil
+            dusk, dawn = _local_hour(civil_set, now), _local_hour(civil_rise, now)
+        result = (_local_hour(set_, now), dusk, dawn, _local_hour(rise, now))
+
+    _night_cache.clear()        # only ever one day in here
+    _night_cache[key] = result
+    return result
 
 
 def set_rgba(cr, rgba):
@@ -180,7 +307,31 @@ def centered_text(cr, text, x, y, size, rgba, bold=False):
     cr.show_text(text)
 
 
-def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False):
+def _hour_angle(h):
+    """Cairo angle for an hour of the 24-hour dial, with 0 at the top."""
+    return -math.pi / 2 + math.radians(h * 15)
+
+
+def _band(cr, cx, cy, r_out, r_in, h_from, h_to, colour, whole=False):
+    """Fill the ring between two hours, going forward and wrapping past midnight.
+
+    Equal hours mean an empty segment, not a full circle, so the caller asks
+    for the whole ring explicitly.
+    """
+    span = 24.0 if whole else (h_to - h_from) % 24
+    if span < 1 / 3600:
+        return
+    a0, a1 = _hour_angle(h_from), _hour_angle(h_from + span)
+    cr.new_path()
+    cr.arc(cx, cy, r_out, a0, a1)
+    cr.arc_negative(cx, cy, r_in, a1, a0)
+    cr.close_path()
+    set_rgba(cr, colour)
+    cr.fill()
+
+
+def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False,
+               place=None):
     """Draw the whole clock into a size x size area. Used by the window and tests."""
     theme = THEMES["dark" if dark else "light"]
     cx = cy = size / 2
@@ -194,18 +345,24 @@ def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False):
     set_rgba(cr, theme["rim"])
     cr.stroke()
 
-    # Night shading: on a 24h dial with 0 at the top, 18:00 to 06:00 is the
-    # top half, so shade a light band there.
+    # Night shading. With a place to go on, this is the real night for today:
+    # the darker core is between civil dusk and dawn, with the twilight either
+    # side of it a shade lighter. It shrinks, grows and slides round the top of
+    # the dial over the year. Without a place, fall back to a flat 18:00-06:00.
     band_outer = r * 0.97
     band_inner = r * 0.80
-    a0 = -math.pi / 2 + math.radians(-90)  # 18:00
-    a1 = -math.pi / 2 + math.radians(90)   # 06:00
-    cr.new_path()
-    cr.arc(cx, cy, band_outer, a0, a1)
-    cr.arc_negative(cx, cy, band_inner, a1, a0)
-    cr.close_path()
-    set_rgba(cr, theme["night"])
-    cr.fill()
+    arc = night_arc(now, *place) if place else (18.0, 18.0, 6.0, 6.0)
+
+    if arc == ALWAYS_UP:
+        pass                                    # midnight sun: no band at all
+    elif arc == ALWAYS_DOWN:                    # polar night: dark all round
+        _band(cr, cx, cy, band_outer, band_inner, 0.0, 24.0, theme["night"],
+              whole=True)
+    else:
+        sunset, dusk, dawn, sunrise = arc
+        _band(cr, cx, cy, band_outer, band_inner, sunset, dusk, theme["twilight"])
+        _band(cr, cx, cy, band_outer, band_inner, dusk, dawn, theme["night"])
+        _band(cr, cx, cy, band_outer, band_inner, dawn, sunrise, theme["twilight"])
 
     # Ticks: 24 hour ticks plus quarter-hour minor ticks.
     for i in range(96):
@@ -438,6 +595,45 @@ class ClockWindow(Gtk.Window):
 
     # ---- layout helpers
 
+    def place(self):
+        """Latitude and longitude for the night band, or None for a flat band."""
+        if not self.cfg.get("real_night", True):
+            return None
+        lat, lon = self.cfg.get("latitude"), self.cfg.get("longitude")
+        if lat is None or lon is None:
+            return None
+        try:
+            lat, lon = float(lat), float(lon)
+        except (TypeError, ValueError):
+            return None
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return None
+        return lat, lon
+
+    def on_toggle_real_night(self, item):
+        self.cfg["real_night"] = item.get_active()
+        self.schedule_save()
+        self.tick()
+
+    def sun_label(self):
+        """Today's sun times for the menu, or why there aren't any."""
+        place = self.place()
+        if place is None:
+            return "Night band: fixed 18:00 to 06:00"
+        arc = night_arc(datetime.now().astimezone(), *place)
+        if arc == ALWAYS_UP:
+            return "The sun doesn't set today"
+        if arc == ALWAYS_DOWN:
+            return "The sun doesn't rise today"
+        sunset, dusk, dawn, sunrise = arc
+
+        def hm(h):
+            h %= 24
+            return f"{int(h):02d}:{int(round((h % 1) * 60)) % 60:02d}"
+
+        return (f"Sunset {hm(sunset)}, sunrise {hm(sunrise)} "
+                f"(dark {hm(dusk)} to {hm(dawn)})")
+
     def apply_layer(self):
         self.set_keep_above(self.cfg["on_top"])
         self.set_keep_below(not self.cfg["on_top"])
@@ -556,6 +752,11 @@ class ClockWindow(Gtk.Window):
         sec.connect("toggled", self.on_toggle_seconds)
         menu.append(sec)
 
+        self.night_item = Gtk.CheckMenuItem(label="Night band follows the sun")
+        self.night_item.set_active(self.cfg.get("real_night", True))
+        self.night_item.connect("toggled", self.on_toggle_real_night)
+        menu.append(self.night_item)
+
         top = Gtk.CheckMenuItem(label="Always on top")
         top.set_active(self.cfg["on_top"])
         top.connect("toggled", self.on_toggle_on_top)
@@ -591,6 +792,10 @@ class ClockWindow(Gtk.Window):
         self.moon_item = Gtk.MenuItem(label="")
         self.moon_item.set_sensitive(False)
         menu.append(self.moon_item)
+
+        self.sun_item = Gtk.MenuItem(label="")
+        self.sun_item.set_sensitive(False)
+        menu.append(self.sun_item)
 
         quit_item = Gtk.MenuItem(label="Quit")
         quit_item.connect("activate", lambda _i: self.close())
@@ -647,7 +852,7 @@ class ClockWindow(Gtk.Window):
         cr.set_operator(cairo.OPERATOR_OVER)
         size = min(self.get_allocated_width(), self.get_allocated_height())
         draw_clock(cr, size, datetime.now().astimezone(), self.cfg["dark"],
-                   self.cfg["show_seconds"], self.hover)
+                   self.cfg["show_seconds"], self.hover, place=self.place())
         return False
 
     def on_button_press(self, _widget, event):
@@ -669,6 +874,7 @@ class ClockWindow(Gtk.Window):
             phase = moon_phase()
             self.moon_item.set_label(
                 f"{moon_phase_name(phase)} ({moon_illumination(phase) * 100:.0f}% lit)")
+            self.sun_item.set_label(self.sun_label())
             self.menu.popup_at_pointer(event)
             return True
         return False
@@ -721,11 +927,12 @@ class ClockWindow(Gtk.Window):
         Gtk.main_quit()
 
 
-def render_png(path, size=300, dark=True, when=None):
+def render_png(path, size=300, dark=True, when=None, place=None):
     """Write a still image of the clock, for previews and tests."""
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
     cr = cairo.Context(surface)
-    draw_clock(cr, size, when or datetime.now().astimezone(), dark, True, hover=True)
+    draw_clock(cr, size, when or datetime.now().astimezone(), dark, True,
+               hover=True, place=place)
     surface.write_to_png(path)
 
 
