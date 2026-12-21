@@ -2,7 +2,7 @@
 
 A small 24-hour analog clock widget for the Linux Mint (Cinnamon) desktop.
 
-The hour hand goes round once a day, with midnight (0) at the top and noon at the bottom. The shaded band across the top of the dial is the real night where you are, worked out from your latitude and longitude, so it shrinks and grows through the year. Inside the face there is a tiny digital clock, the date, and the current moon phase.
+The hour hand goes round once a day, with midnight (0) at the top and noon at the bottom. The shaded band across the top of the dial is the real night where you are, worked out from your latitude and longitude, so it shrinks and grows through the year. Up to four clocks can run at once, each on its own city. Inside the face there is a tiny digital clock, the date, and the current moon phase.
 
 | Dark | Light |
 | --- | --- |
@@ -69,6 +69,47 @@ South of the equator is a negative latitude, west of Greenwich a negative
 longitude. "Night band follows the sun" in the menu turns it off, which gives
 the plain 18:00 to 06:00 band back. Far enough north or south the band fills
 the whole dial through polar night, and disappears under the midnight sun.
+
+## Twelve or twenty-four
+
+Two separate switches in the right-click menu. **12-hour face** turns the dial
+into an ordinary clock, numbered 12 round to 11. **12-hour readout** changes
+only the little digital clock, so you can have a 24-hour dial with a familiar
+`6:18 PM` underneath it, or the other way round.
+
+The night band only appears on the 24-hour dial. It is not an oversight: a
+night here runs to fifteen hours in December, which will not fit on a face
+that holds twelve, and half a night is ambiguous anyway, since 8 on a 12-hour
+dial is both morning and evening. The 12-hour face is a plain clock.
+
+## More than one clock
+
+Up to four, each on its own city, each with its own everything: theme, size,
+corner, face format, night band and aurora watch. Right-click and choose
+**Add another clock**, then give it a name, a latitude, a longitude and a time
+zone. Clones are marked with a small pip under the centre, so the original is
+always the one without.
+
+The time zone is what makes it a world clock rather than four copies of your
+own: a clock labelled Reykjavik shows Reykjavik's time, and its night band is
+Reykjavik's night. Leave the zone blank and the clock uses this machine's
+time. Use an ordinary IANA name:
+
+| City | Latitude | Longitude | Time zone |
+| --- | --- | --- | --- |
+| Billings | 45.7833 | -108.5007 | America/Denver |
+| Reykjavik | 64.15 | -21.94 | Atlantic/Reykjavik |
+| Oslo | 59.91 | 10.75 | Europe/Oslo |
+| Sydney | -33.87 | 151.21 | Australia/Sydney |
+
+Each clock goes to a free corner when it opens. Drag one near another and they
+snap edge to edge, so you can tile them into a row or a block; drag one near a
+screen edge and it snaps there as before. **Close this clock** shuts one;
+closing the last one quits, and **Quit all clocks** does the lot.
+
+New clocks come with the aurora watch off, since the original is already
+doing it, but you can turn it on for any of them. They share one trip to NOAA
+between them, so four watching clocks cost the same traffic as one.
 
 ## Watching for the aurora
 

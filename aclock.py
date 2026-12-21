@@ -32,8 +32,10 @@ import os
 import signal
 import sys
 import threading
+import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import cairo
 import gi
@@ -55,7 +57,7 @@ SNAP_DISTANCE = 48  # px from a screen edge at which the clock snaps to it
 SNAP_MARGIN = 8     # gap left between the clock and the screen edge
 FLASH_SECONDS = 4   # how long a second launch lifts the clock above the windows
 
-DEFAULTS = {
+CLOCK_DEFAULTS = {
     "size": 220,
     "x": None,
     "y": None,
@@ -73,7 +75,16 @@ DEFAULTS = {
     "aurora_reach_deg": 9,      # how far north to look: ~1000 km, see below
     "aurora_gate_kp": 4.0,      # below this, don't bother with the big file
     "aurora_poll_minutes": 10,
+    # Each clock carries its own copy of all of the above, so a clone showing
+    # another city keeps its own theme, size, corner and aurora watch.
+    "name": "",             # city label under the date; blank hides the line
+    "timezone": "",         # IANA name, e.g. Europe/Oslo; blank means this machine
+    "hours": 24,            # 24 for the whole-day dial, 12 for an ordinary one
+    "digital_hours": 24,    # the readout's own format, set separately
+    "clone": False,         # marked on the face so the original is obvious
 }
+
+MAX_CLOCKS = 4
 
 # Colours as (r, g, b, a) with 0..1 components.
 THEMES = {
@@ -253,7 +264,11 @@ def night_arc(now, lat, lon):
             dusk, dawn = _local_hour(civil_set, now), _local_hour(civil_rise, now)
         result = (_local_hour(set_, now), dusk, dawn, _local_hour(rise, now))
 
-    _night_cache.clear()        # only ever one day in here
+    # Keyed by place as well as date, so several clocks in different cities
+    # each keep their own answer. Trim rather than clear: the other clocks
+    # would otherwise lose theirs every time one of them looked.
+    if len(_night_cache) > 2 * MAX_CLOCKS:
+        _night_cache.clear()
     _night_cache[key] = result
     return result
 
@@ -283,8 +298,29 @@ USER_AGENT = "AClock/1.0 (+https://hobochocolate.com)"
 LONGITUDE_SPREAD = 3    # degrees either side: the view north is wide
 
 
+# Several clocks may be watching at once. The feeds only refresh every few
+# minutes, so one answer is shared between them rather than each fetching its
+# own copy of a file that is nearly a megabyte.
+_feed_cache = {}
+_feed_lock = threading.Lock()
+FEED_TTL = 240
+
+
 def _fetch_json(url):
     """Fetch and parse, or return None. Never raises: this runs unattended."""
+    now = time.monotonic()
+    with _feed_lock:
+        cached = _feed_cache.get(url)
+        if cached is not None and now - cached[0] < FEED_TTL:
+            return cached[1]
+    payload = _fetch_json_uncached(url)
+    if payload is not None:
+        with _feed_lock:
+            _feed_cache[url] = (time.monotonic(), payload)
+    return payload
+
+
+def _fetch_json_uncached(url):
     try:
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
@@ -441,8 +477,15 @@ def _band(cr, cx, cy, r_out, r_in, h_from, h_to, colour, whole=False):
 
 
 def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False,
-               place=None, aurora=False):
-    """Draw the whole clock into a size x size area. Used by the window and tests."""
+               place=None, aurora=False, hours=24, digital_hours=24,
+               name="", clone=False):
+    """Draw the whole clock into a size x size area. Used by the window and tests.
+
+    `hours` is 24 for the whole-day dial or 12 for an ordinary face. The night
+    band only appears on the 24-hour dial: a winter night here runs to fifteen
+    hours, which simply will not fit on a face that only holds twelve, and
+    half of one is ambiguous anyway since you cannot tell 8am from 8pm.
+    """
     theme = THEMES["dark" if dark else "light"]
     cx = cy = size / 2
     r = size / 2 - max(2, size * 0.02)
@@ -461,7 +504,8 @@ def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False,
     # the dial over the year. Without a place, fall back to a flat 18:00-06:00.
     band_outer = r * 0.97
     band_inner = r * 0.80
-    arc = night_arc(now, *place) if place else (18.0, 18.0, 6.0, 6.0)
+    arc = (night_arc(now, *place) if place else (18.0, 18.0, 6.0, 6.0)) \
+        if hours == 24 else ALWAYS_UP
 
     if arc == ALWAYS_UP:
         pass                                    # midnight sun: no band at all
@@ -474,14 +518,19 @@ def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False,
         _band(cr, cx, cy, band_outer, band_inner, dusk, dawn, theme["night"])
         _band(cr, cx, cy, band_outer, band_inner, dawn, sunrise, theme["twilight"])
 
-    # Ticks: 24 hour ticks plus quarter-hour minor ticks.
-    for i in range(96):
-        ang = 2 * math.pi * i / 96
+    # Ticks. The 24-hour dial marks every hour with quarter-hour ticks between;
+    # the 12-hour one marks every hour with a tick a minute, as a clock does.
+    steps = 96 if hours == 24 else 60
+    per_hour = steps // hours
+    for i in range(steps):
+        ang = 2 * math.pi * i / steps
         dx, dy = math.sin(ang), -math.cos(ang)
-        if i % 4 == 0:
-            hour = i // 4
+        if i % per_hour == 0:
+            hour = i // per_hour
+            quarter = hours // 4            # 6 on the long dial, 3 on the short
             inner = r * (0.84 if hour % 2 == 0 else 0.87)
-            cr.set_line_width(max(1.0, size * (0.012 if hour % 6 == 0 else 0.007)))
+            heavy = hour % quarter == 0
+            cr.set_line_width(max(1.0, size * (0.012 if heavy else 0.007)))
             set_rgba(cr, theme["tick_major"])
         else:
             inner = r * 0.92
@@ -491,14 +540,18 @@ def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False,
         cr.line_to(cx + dx * r * 0.96, cy + dy * r * 0.96)
         cr.stroke()
 
-    # Numbers for even hours.
+    # Numbers: every second hour on the crowded 24-hour dial, all twelve on
+    # the other, where 0 is written 12 as people expect.
     num_r = r * 0.71
-    num_size = max(6.0, size * 0.052)
-    for hour in range(0, 24, 2):
-        ang = 2 * math.pi * hour / 24
+    num_size = max(6.0, size * (0.052 if hours == 24 else 0.062))
+    marks = range(0, 24, 2) if hours == 24 else range(12)
+    for hour in marks:
+        ang = 2 * math.pi * hour / hours
         x = cx + math.sin(ang) * num_r
         y = cy - math.cos(ang) * num_r
-        centered_text(cr, str(hour), x, y, num_size, theme["number"], bold=hour % 6 == 0)
+        label = str(hour) if hours == 24 else str(hour or 12)
+        bold = hour % (hours // 4) == 0
+        centered_text(cr, label, x, y, num_size, theme["number"], bold=bold)
 
     # Moon phase in the upper part of the face.
     phase = moon_phase(now.astimezone(timezone.utc))
@@ -508,18 +561,36 @@ def draw_clock(cr, size, now, dark=True, show_seconds=True, hover=False,
     centered_text(cr, "HoboChocolate", cx, cy - r * 0.19, max(4.0, size * 0.026),
                   theme["watermark"])
 
-    # Tiny digital clock in the lower part.
-    digital = now.strftime("%H:%M:%S" if show_seconds else "%H:%M")
+    # Tiny digital clock in the lower part. Its format is set separately from
+    # the dial's, so a 24-hour face can carry a 12-hour readout or the reverse.
+    if digital_hours == 12:
+        shape = "%I:%M:%S %p" if show_seconds else "%I:%M %p"
+        digital = now.strftime(shape).lstrip("0")
+    else:
+        digital = now.strftime("%H:%M:%S" if show_seconds else "%H:%M")
     centered_text(cr, digital, cx, cy + r * 0.34, max(6.0, size * 0.058), theme["digital"])
     centered_text(cr, now.strftime("%a %d %b"), cx, cy + r * 0.46,
                   max(5.0, size * 0.038), theme["tick_minor"])
 
+    # The city, under the date. Dropped on a small face, where there is no
+    # room for it and it would only turn into a smudge.
+    if name and size >= 170:
+        centered_text(cr, name, cx, cy + r * 0.58, max(5.0, size * 0.034),
+                      theme["number"])
+
+    # Clones carry a small pip just under the hub, where nothing else sits,
+    # so the original is always the one without it.
+    if clone:
+        cr.arc(cx, cy + r * 0.17, max(1.5, size * 0.011), 0, 2 * math.pi)
+        set_rgba(cr, theme["tick_minor"])
+        cr.fill()
+
     # Hands.
     secs = now.second + now.microsecond / 1e6
     mins = now.minute + secs / 60
-    hours = now.hour + mins / 60
-    draw_hand(cr, cx, cy, 2 * math.pi * hours / 24, r * 0.52, r * 0.08,
-              max(2.0, size * 0.028), theme["hour"])
+    clock_hours = now.hour + mins / 60
+    draw_hand(cr, cx, cy, 2 * math.pi * (clock_hours % hours) / hours,
+              r * 0.52, r * 0.08, max(2.0, size * 0.028), theme["hour"])
     draw_hand(cr, cx, cy, 2 * math.pi * mins / 60, r * 0.80, r * 0.10,
               max(1.5, size * 0.016), theme["minute"])
     if show_seconds:
@@ -622,22 +693,59 @@ def claim_single_instance():
     return f
 
 
-def load_config():
-    cfg = dict(DEFAULTS)
-    try:
-        with open(CONFIG_PATH) as f:
-            cfg.update(json.load(f))
-    except (OSError, ValueError):
-        pass
-    cfg["size"] = int(min(MAX_SIZE, max(MIN_SIZE, cfg["size"])))
+def clean_clock(spec):
+    """One clock's settings, with anything missing or silly put right."""
+    cfg = dict(CLOCK_DEFAULTS)
+    if isinstance(spec, dict):
+        cfg.update(spec)
+    cfg["size"] = int(min(MAX_SIZE, max(MIN_SIZE, _as_number(cfg["size"], 220))))
+    for key in ("hours", "digital_hours"):
+        cfg[key] = 12 if _as_number(cfg[key], 24) == 12 else 24
+    cfg["name"] = str(cfg.get("name") or "")[:24]
+    cfg["timezone"] = str(cfg.get("timezone") or "")[:64]
+    cfg["clone"] = bool(cfg.get("clone"))
     return cfg
 
 
-def save_config(cfg):
+def _as_number(value, fallback):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def load_clocks():
+    """Every clock in the config file, oldest format included.
+
+    Before clones there was one clock and the file was its settings. Such a
+    file is read as a single clock rather than thrown away.
+    """
+    raw = None
+    try:
+        with open(CONFIG_PATH) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        pass
+
+    if isinstance(raw, dict) and isinstance(raw.get("clocks"), list):
+        specs = raw["clocks"]
+    elif isinstance(raw, dict) and raw:
+        specs = [raw]                       # the single-clock file from before
+    else:
+        specs = [{}]
+    clocks = [clean_clock(spec) for spec in specs[:MAX_CLOCKS]
+              if isinstance(spec, dict)]
+    if not clocks:
+        clocks = [clean_clock({})]
+    clocks[0]["clone"] = False              # the first one is always the original
+    return clocks
+
+
+def save_clocks(specs):
     os.makedirs(CONFIG_DIR, exist_ok=True)
     tmp = CONFIG_PATH + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
+        json.dump({"version": 2, "clocks": list(specs)}, f, indent=2)
     os.replace(tmp, CONFIG_PATH)
 
 
@@ -650,12 +758,12 @@ def inside(rect, x, y):
 
 
 class ClockWindow(Gtk.Window):
-    def __init__(self):
+    def __init__(self, app, cfg):
         super().__init__(title=APP_NAME)
-        self.cfg = load_config()
+        self.app = app
+        self.cfg = cfg
         self.hover = False
         self.snap_timer = None
-        self.save_timer = None
         self.flash_timer = None
 
         # Aurora watch. `alerting` means conditions are met and unacknowledged;
@@ -906,6 +1014,125 @@ class ClockWindow(Gtk.Window):
             monitor = display.get_primary_monitor() or display.get_monitor(0)
         return monitor.get_workarea()
 
+    def local_now(self):
+        """The time to show, in this clock's own time zone.
+
+        A clock labelled Reykjavik showing Montana's time would be wrong, and
+        so would its night band, which is worked out against whatever zone
+        this returns. Blank, or a name the system doesn't know, means the
+        machine's own time.
+        """
+        zone = self.cfg.get("timezone", "")
+        if zone:
+            try:
+                return datetime.now(ZoneInfo(zone))
+            except Exception:
+                pass
+        return datetime.now().astimezone()
+
+    # ---------------------------------------------------- the city dialog
+
+    def city_dialog(self, title, name="", lat="", lon="", zone=""):
+        """Ask for a city, its coordinates and its zone.
+
+        Returns (name, lat, lon, zone) or None if cancelled.
+        """
+        dialog = Gtk.Dialog(title=title, transient_for=self, modal=True)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Save", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+
+        grid = Gtk.Grid(row_spacing=6, column_spacing=8, margin=12)
+        fields = {}
+        rows = (("City", "name", str(name), "Reykjavik"),
+                ("Latitude", "lat", str(lat), "64.15     north is positive"),
+                ("Longitude", "lon", str(lon), "-21.94    west is negative"),
+                ("Time zone", "zone", str(zone), "Atlantic/Reykjavik  (blank: this machine)"))
+        for row, (label, key, value, hint) in enumerate(rows):
+            grid.attach(Gtk.Label(label=label, halign=Gtk.Align.END), 0, row, 1, 1)
+            entry = Gtk.Entry(text=value, placeholder_text=hint, width_chars=26)
+            entry.set_activates_default(True)
+            grid.attach(entry, 1, row, 1, 1)
+            fields[key] = entry
+
+        warning = Gtk.Label(label="")
+        warning.set_line_wrap(True)
+        grid.attach(warning, 0, len(rows), 2, 1)
+        dialog.get_content_area().add(grid)
+        dialog.show_all()
+
+        try:
+            while True:
+                if dialog.run() != Gtk.ResponseType.OK:
+                    return None
+                values = self.read_city_fields(fields)
+                if values is not None:
+                    return values
+                warning.set_markup(
+                    "<small>Latitude is -90 to 90 and longitude -180 to 180, "
+                    "numbers only, so 45.78 rather than 45\u00b047'N. The time "
+                    "zone must be a name this machine knows, such as "
+                    "Europe/Oslo.</small>")
+        finally:
+            dialog.destroy()
+
+    @staticmethod
+    def read_city_fields(fields):
+        """Pull the four values out, or None if any of them doesn't hold up."""
+        try:
+            lat = float(fields["lat"].get_text().strip())
+            lon = float(fields["lon"].get_text().strip())
+        except ValueError:
+            return None
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return None
+        zone = fields["zone"].get_text().strip()[:64]
+        if zone:
+            # Checked here rather than at drawing time, so a typo is caught
+            # while the person is still looking at the box they typed it in.
+            try:
+                ZoneInfo(zone)
+            except Exception:
+                return None
+        return fields["name"].get_text().strip()[:24], lat, lon, zone
+
+    def ask_for_new_clock(self):
+        if len(self.app.windows) >= MAX_CLOCKS:
+            self.say(f"{MAX_CLOCKS} clocks is the limit. Close one first.")
+            return
+        answer = self.city_dialog("Add another clock")
+        if answer is None:
+            return
+        self.app.new_clock(*answer)
+
+    def ask_to_edit_clock(self):
+        answer = self.city_dialog("This clock's city", self.cfg["name"],
+                                  self.cfg["latitude"], self.cfg["longitude"],
+                                  self.cfg.get("timezone", ""))
+        if answer is None:
+            return
+        (self.cfg["name"], self.cfg["latitude"],
+         self.cfg["longitude"], self.cfg["timezone"]) = answer
+        _night_cache.clear()        # the old place's sunrise no longer applies
+        self.schedule_save()
+        self.tick()
+
+    def say(self, message):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True,
+                                   message_type=Gtk.MessageType.INFO,
+                                   buttons=Gtk.ButtonsType.OK, text=message)
+        dialog.run()
+        dialog.destroy()
+
+    def nearest_corner(self):
+        """Which quarter of the screen this clock is sitting in."""
+        x, y = self.get_position()
+        w, h = self.get_size()
+        wa = self.workarea()
+        side = "left" if x + w / 2 < wa.x + wa.width / 2 else "right"
+        half = "top" if y + h / 2 < wa.y + wa.height / 2 else "bottom"
+        return f"{half}-{side}"
+
     def place_in_corner(self, corner):
         wa = self.workarea()
         w, h = self.get_size()
@@ -932,6 +1159,26 @@ class ClockWindow(Gtk.Window):
             ny = top
         elif abs(y - bottom) <= SNAP_DISTANCE:
             ny = bottom
+
+        # Clocks snap to each other as well as to the screen, which is how
+        # you tile two or three of them into a row or a block.
+        for other in self.app.windows:
+            if other is self:
+                continue
+            ox, oy = other.get_position()
+            ow, oh = other.get_size()
+            overlap_y = (y < oy + oh + SNAP_DISTANCE) and (oy < y + h + SNAP_DISTANCE)
+            overlap_x = (x < ox + ow + SNAP_DISTANCE) and (ox < x + w + SNAP_DISTANCE)
+            if overlap_y:
+                if abs(x - (ox + ow)) <= SNAP_DISTANCE:
+                    nx, ny = ox + ow, oy          # butt up on its right
+                elif abs((x + w) - ox) <= SNAP_DISTANCE:
+                    nx, ny = ox - w, oy           # butt up on its left
+            if overlap_x and (nx, ny) == (x, y):
+                if abs(y - (oy + oh)) <= SNAP_DISTANCE:
+                    nx, ny = ox, oy + oh          # sit underneath it
+                elif abs((y + h) - oy) <= SNAP_DISTANCE:
+                    nx, ny = ox, oy - h           # sit on top of it
         # Keep it fully on screen.
         nx = min(max(nx, wa.x), wa.x + wa.width - w)
         ny = min(max(ny, wa.y), wa.y + wa.height - h)
@@ -945,14 +1192,7 @@ class ClockWindow(Gtk.Window):
         self.schedule_save()
 
     def schedule_save(self):
-        if self.save_timer:
-            GLib.source_remove(self.save_timer)
-        self.save_timer = GLib.timeout_add(500, self.flush_save)
-
-    def flush_save(self):
-        self.save_timer = None
-        save_config(self.cfg)
-        return False
+        self.app.schedule_save()
 
     def set_clock_size(self, size):
         size = int(min(MAX_SIZE, max(MIN_SIZE, size)))
@@ -991,6 +1231,16 @@ class ClockWindow(Gtk.Window):
         sec.set_active(self.cfg["show_seconds"])
         sec.connect("toggled", self.on_toggle_seconds)
         menu.append(sec)
+
+        self.face12 = Gtk.CheckMenuItem(label="12-hour face")
+        self.face12.set_active(self.cfg["hours"] == 12)
+        self.face12.connect("toggled", self.on_toggle_face_hours)
+        menu.append(self.face12)
+
+        self.digital12 = Gtk.CheckMenuItem(label="12-hour readout")
+        self.digital12.set_active(self.cfg["digital_hours"] == 12)
+        self.digital12.connect("toggled", self.on_toggle_digital_hours)
+        menu.append(self.digital12)
 
         self.aurora_item = Gtk.CheckMenuItem(label="Watch for the aurora")
         self.aurora_item.set_active(self.cfg.get("aurora_alerts", True))
@@ -1046,8 +1296,24 @@ class ClockWindow(Gtk.Window):
         self.aurora_status.set_sensitive(False)
         menu.append(self.aurora_status)
 
-        quit_item = Gtk.MenuItem(label="Quit")
-        quit_item.connect("activate", lambda _i: self.close())
+        menu.append(Gtk.SeparatorMenuItem())
+
+        self.add_item = Gtk.MenuItem(label="Add another clock\u2026")
+        self.add_item.connect("activate", lambda _i: self.ask_for_new_clock())
+        menu.append(self.add_item)
+
+        self.edit_item = Gtk.MenuItem(label="Set this clock's city\u2026")
+        self.edit_item.connect("activate", lambda _i: self.ask_to_edit_clock())
+        menu.append(self.edit_item)
+
+        self.close_item = Gtk.MenuItem(label="Close this clock")
+        self.close_item.connect("activate", lambda _i: self.destroy())
+        menu.append(self.close_item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        quit_item = Gtk.MenuItem(label="Quit all clocks")
+        quit_item.connect("activate", lambda _i: self.app.quit_all())
         menu.append(quit_item)
         menu.show_all()
         return menu
@@ -1058,6 +1324,16 @@ class ClockWindow(Gtk.Window):
             self.dark_item.set_active(self.cfg["dark"])
         self.schedule_save()
         self.queue_draw()
+
+    def on_toggle_face_hours(self, item):
+        self.cfg["hours"] = 12 if item.get_active() else 24
+        self.schedule_save()
+        self.tick()
+
+    def on_toggle_digital_hours(self, item):
+        self.cfg["digital_hours"] = 12 if item.get_active() else 24
+        self.schedule_save()
+        self.tick()
 
     def on_toggle_seconds(self, item):
         self.cfg["show_seconds"] = item.get_active()
@@ -1100,9 +1376,11 @@ class ClockWindow(Gtk.Window):
         cr.paint()
         cr.set_operator(cairo.OPERATOR_OVER)
         size = min(self.get_allocated_width(), self.get_allocated_height())
-        draw_clock(cr, size, datetime.now().astimezone(), self.cfg["dark"],
+        draw_clock(cr, size, self.local_now(), self.cfg["dark"],
                    self.cfg["show_seconds"], self.hover, place=self.place(),
-                   aurora=self.aurora_lit)
+                   aurora=self.aurora_lit, hours=self.cfg["hours"],
+                   digital_hours=self.cfg["digital_hours"],
+                   name=self.cfg["name"], clone=self.cfg["clone"])
         return False
 
     def on_button_press(self, _widget, event):
@@ -1179,10 +1457,111 @@ class ClockWindow(Gtk.Window):
         return False
 
     def on_destroy(self, *_args):
+        self.app.forget(self)
+
+
+# ------------------------------------------------------------------- app
+
+
+class ClockApp:
+    """Owns every clock window and the one config file they share.
+
+    One process, several windows. That keeps the single-instance lock
+    meaningful, lets the clocks snap to each other, and lets them share one
+    trip to NOAA between them rather than one each.
+    """
+
+    def __init__(self):
+        self.windows = []
+        self.save_timer = None
+
+    def start(self):
+        for cfg in load_clocks():
+            self.open_window(cfg)
+
+    def open_window(self, cfg):
+        window = ClockWindow(self, cfg)
+        self.windows.append(window)
+        window.show_all()
+        return window
+
+    def specs(self):
+        return [w.cfg for w in self.windows]
+
+    # ---- adding and removing
+
+    def free_corner(self):
+        """A corner no clock is sitting in, or None once they are all taken."""
+        taken = set()
+        for w in self.windows:
+            try:
+                taken.add(w.nearest_corner())
+            except Exception:
+                pass
+        for corner in ("top-left", "top-right", "bottom-left", "bottom-right"):
+            if corner not in taken:
+                return corner
+        return None
+
+    def new_clock(self, name, lat, lon, zone=""):
+        """Add a clone. Copies the first clock's look, not its place or city."""
+        if len(self.windows) >= MAX_CLOCKS:
+            return None
+        base = dict(self.windows[0].cfg) if self.windows else dict(CLOCK_DEFAULTS)
+        spec = clean_clock({
+            **base,
+            "name": name,
+            "latitude": lat,
+            "longitude": lon,
+            "timezone": zone,
+            "clone": True,
+            "aurora_alerts": False,   # the original does the watching
+            "x": None, "y": None,
+        })
+        window = self.open_window(spec)
+        corner = self.free_corner() or "bottom-right"
+        GLib.idle_add(window.place_in_corner, corner)
+        self.schedule_save()
+        return window
+
+    def flash_to_front(self, *_args):
+        """A second launch: show where all of them are, not just the first."""
+        for window in list(self.windows):
+            window.flash_to_front()
+        return GLib.SOURCE_CONTINUE
+
+    def forget(self, window):
+        """A clock was closed. Save what is left; quit when none remain."""
+        if window in self.windows:
+            self.windows.remove(window)
+        if not self.windows:
+            self.flush_save()
+            Gtk.main_quit()
+        else:
+            self.flush_save()
+
+    def quit_all(self):
+        self.flush_save()
+        for window in list(self.windows):
+            window.destroy()
+        Gtk.main_quit()
+
+    # ---- saving
+
+    def schedule_save(self):
         if self.save_timer:
             GLib.source_remove(self.save_timer)
-        save_config(self.cfg)
-        Gtk.main_quit()
+        self.save_timer = GLib.timeout_add(500, self.flush_save)
+
+    def flush_save(self):
+        if self.save_timer:
+            GLib.source_remove(self.save_timer)
+        self.save_timer = None
+        try:
+            save_clocks(self.specs())
+        except OSError:
+            pass            # a clock that cannot save its place still tells the time
+        return False
 
 
 def render_png(path, size=300, dark=True, when=None, place=None):
@@ -1203,13 +1582,14 @@ def main():
         print("AClock is already running.", file=sys.stderr)
         return
 
-    win = ClockWindow()
-    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, win.flash_to_front)
+    app = ClockApp()
+    app.start()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, app.flash_to_front)
     if "--test-alert" in sys.argv:
         # Rehearse the aurora alert without waiting months for a real storm.
-        win.aurora_best = 42
-        GLib.timeout_add_seconds(2, win.begin_aurora_alert)
-    win.show_all()
+        first = app.windows[0]
+        first.aurora_best = 42
+        GLib.timeout_add_seconds(2, first.begin_aurora_alert)
     Gtk.main()
     lock.close()
 
